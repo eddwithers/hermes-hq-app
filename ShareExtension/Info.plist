@@ -14,7 +14,7 @@
 	<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 	<!-- The same scoped ATS policy as the app (App/Info.plist): enforce ATS on the public internet while allowing
-	     local networking and private/Tailscale MagicDNS domains verified by ShareSender.cleartextAllowed and ShareReach. -->
+	     local networking and private/Tailscale MagicDNS domains and CIDR ranges verified by ShareSender.cleartextAllowed and ShareReach. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key><true/>
@@ -23,6 +23,14 @@
 			<key>ts.net</key>
 			<dict>
 				<key>NSIncludesSubdomains</key><true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+			</dict>
+			<key>100.64.0.0/10</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+			</dict>
+			<key>fd7a:115c:a1e0::/48</key>
+			<dict>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
 			</dict>
 			<key>home.arpa</key>

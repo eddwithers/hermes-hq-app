@@ -69,6 +69,62 @@ private nonisolated final class RawFileURLImageProvider: NSItemProvider, @unchec
             let tsNet = try #require(exceptions["ts.net"] as? [String: Any], "\(relativePath) missing ts.net exception")
             #expect(tsNet["NSIncludesSubdomains"] as? Bool == true)
             #expect(tsNet["NSExceptionAllowsInsecureHTTPLoads"] as? Bool == true)
+            for cidr in ["100.64.0.0/10", "fd7a:115c:a1e0::/48"] {
+                let entry = try #require(exceptions[cidr] as? [String: Any], "\(relativePath) missing \(cidr) exception")
+                #expect(entry["NSExceptionAllowsInsecureHTTPLoads"] as? Bool == true, "\(relativePath) \(cidr) should allow insecure HTTP")
+            }
+        }
+    }
+
+    @Test func urlSessionATSAllowsPrivateAndTailscaleIPsWhileBlockingPublicHTTP() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 0.35
+        config.timeoutIntervalForResource = 0.35
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        func isATSBlocked(_ urlString: String) async -> (blocked: Bool, code: Int) {
+            let url = URL(string: urlString)!
+            do {
+                _ = try await session.data(from: url)
+                return (false, 0)
+            } catch let error as URLError {
+                return (error.code == .appTransportSecurityRequiresSecureConnection, error.errorCode)
+            } catch {
+                let ns = error as NSError
+                return (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorAppTransportSecurityRequiresSecureConnection, ns.code)
+            }
+        }
+
+        let allowedURLs = [
+            "http://127.0.0.1:1/",
+            "http://10.0.0.1:1/",
+            "http://172.16.0.1:1/",
+            "http://192.168.0.1:1/",
+            "http://169.254.0.1:1/",
+            "http://100.64.0.1:1/",
+            "http://100.100.0.1:1/",
+            "http://100.127.255.254:1/",
+            "http://[fd7a:115c:a1e0::1]:1/",
+            "http://[fc00::1]:1/",
+            "http://[fe80::1]:1/",
+        ]
+        for url in allowedURLs {
+            let res = await isATSBlocked(url)
+            #expect(!res.blocked, "ATS unexpectedly blocked allowed cleartext URL \(url) (code \(res.code))")
+        }
+
+        let blockedURLs = [
+            "http://198.51.100.1:1/",
+            "http://100.63.255.254:1/",
+            "http://100.128.0.1:1/",
+            "http://172.32.0.1:1/",
+            "http://example.com/",
+        ]
+        for url in blockedURLs {
+            let res = await isATSBlocked(url)
+            #expect(res.blocked, "ATS failed to block public cleartext URL \(url) (code \(res.code))")
         }
     }
 

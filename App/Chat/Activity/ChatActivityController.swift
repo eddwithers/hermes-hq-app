@@ -22,6 +22,7 @@ import UIKit
     private var installed = false
     private var attached = false
     private var settingsObserver: NSObjectProtocol?
+    private var teammateWaitsObserver: NSObjectProtocol?
     /// The shelf's height is changing: the transcript's rows on screen stay where they are (§7.3).
     private(set) var shelfChanging = false
 
@@ -160,6 +161,10 @@ import UIKit
             NotificationCenter.default.removeObserver(settingsObserver)
             self.settingsObserver = nil
         }
+        if let teammateWaitsObserver {
+            NotificationCenter.default.removeObserver(teammateWaitsObserver)
+            self.teammateWaitsObserver = nil
+        }
         ActivityClock.shared.unsubscribe(self)
         backgroundPoll?.cancel()        // [background]
         backgroundPoll = nil
@@ -255,6 +260,12 @@ import UIKit
         settingsObserver = NotificationCenter.default.addObserver(forName: ToolCallSettings.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.settingsChanged() }
         }
+        teammateWaitsObserver = NotificationCenter.default.addObserver(forName: TeammateWaitsStore.didChange, object: nil, queue: .main) { [weak self] note in
+            guard note.object == nil || (note.object as AnyObject) === TeammateWaitsStore.shared else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.teammateDismissalsChanged() }
+            }
+        }
         provider?.onActivityChange = { [weak self] in self?.activityChanged() }
         updateShelf(animated: false)
         updateStatusTap()
@@ -329,6 +340,14 @@ import UIKit
 
     private func dismissAllTeammates(_ rows: [BotDeliveryRow]) {
         TeammateWaitsStore.shared.dismissAll(rows)
+        collapseShelfIfTeammatesCleared()
+        updateShelf(animated: true)
+    }
+
+    private func teammateDismissalsChanged() {
+        guard installed, !teammateWaits.isEmpty else { return }
+        let visible = TeammateWaitsStore.shared.visible(teammateWaits, now: Date().timeIntervalSince1970)
+        guard visible != lastVisibleTeammates else { return }
         collapseShelfIfTeammatesCleared()
         updateShelf(animated: true)
     }

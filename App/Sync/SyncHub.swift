@@ -74,6 +74,13 @@ import UIKit
                     self?.settings.first(where: { $0.syncName == "settings" })?.checkNow()
                 }
             },
+            NotificationCenter.default.addObserver(forName: TeammateWaitsStore.didChange, object: nil, queue: .main) { [weak self] note in
+                guard note.object == nil || (note.object as AnyObject) === TeammateWaitsStore.shared else { return }
+                guard note.userInfo?[TeammateWaitsStore.sourceUserInfoKey] as? String == "local" else { return }
+                MainActor.assumeIsolated {
+                    self?.settings.first(where: { $0.syncName == "settings" })?.checkNow()
+                }
+            },
             NotificationCenter.default.addObserver(forName: HermesDesktopFolderAccess.didChange, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.uiPrefs?.setLocalChannel(Self.makeLocalChannel())
@@ -165,6 +172,9 @@ import UIKit
         Theme.shared.reload()
         AppearanceSetting.applyEverywhere()
         PromptLibrary.shared.reloadStored()
+        if keys.contains(TeammateWaitsStore.stateKey) {
+            TeammateWaitsStore.shared.reload()
+        }
         let center = NotificationCenter.default
         for name in [IntroSplash.didChange, FileBrowserPref.didChange, MessageReactionsPref.didChange, ToolCallSettings.didChange,
                      KanbanTabOverride.didChange, AttachmentLimit.didChange, TalkController.readRepliesAloudChanged,

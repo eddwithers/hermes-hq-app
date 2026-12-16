@@ -449,4 +449,117 @@ struct GatewaySyncTests {
         #expect(out.map(\.id) == ["new", "c", "a", "theirs"])
         #expect(out.first { $0.id == "a" }?.size == 2)
     }
+
+    @Test func teammateWaitDismissalSyncsAcrossDevicesAndResurfacesOnStateChange() async {
+        let server = SyncFakeServer()
+        let mac = Device("Mac", server: server)
+        let phone = Device("iPhone", server: server)
+        mac.start(); phone.start()
+        await mac.round(); await phone.round()
+
+        let now: Double = 1_700_100_000
+        let failed = BotDeliveryRow(deliveryId: "d-fail", target: "ivy", targetHandle: "ivy", state: .failed,
+                                    since: now - 60, preview: "Check status", reason: "runtime_offline")
+        let cancelled = BotDeliveryRow(deliveryId: "d-cancel", target: "ivy", targetHandle: "ivy", state: .failed,
+                                       since: now - 45, preview: "Old check", reason: "cancelled")
+        let working = BotDeliveryRow(deliveryId: "d-work", target: "otto", targetHandle: "otto", state: .working,
+                                     since: now - 30, preview: "Running check")
+        let macWaits = TeammateWaitsStore(defaults: mac.defaults)
+        let phoneWaits = TeammateWaitsStore(defaults: phone.defaults)
+        var syncedNotices = 0
+        let obs = NotificationCenter.default.addObserver(forName: TeammateWaitsStore.didChange, object: phoneWaits, queue: nil) { note in
+            if note.userInfo?[TeammateWaitsStore.sourceUserInfoKey] as? String == "synced" {
+                syncedNotices += 1
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(obs) }
+        phone.settings.onAdopted = { keys in
+            if keys.contains(TeammateWaitsStore.stateKey) { phoneWaits.reload() }
+        }
+        #expect(phoneWaits.visible([failed, cancelled, working], now: now).map(\.deliveryId) == ["d-fail", "d-cancel", "d-work"])
+
+        // Dismiss on Mac, sync to iPhone.
+        macWaits.dismiss("d-fail", state: .failed, now: now)
+        macWaits.dismiss("d-cancel", state: .failed, now: now)
+        macWaits.dismiss("d-work", state: .working, now: now)
+        mac.settings.checkNow()
+        await mac.round()
+        await phone.round()
+
+        // The live phone store reloaded via onAdopted and hides all three dismissals.
+        #expect(syncedNotices == 1)
+        #expect(phoneWaits.visible([failed, cancelled, working], now: now).isEmpty)
+
+        // Calling reload again with no change emits no redundant notification.
+        phoneWaits.reload()
+        #expect(syncedNotices == 1)
+
+        // If the working delivery later changes state (e.g. to waiting_on_you), it resurfaces on both devices.
+        let nowWaiting = BotDeliveryRow(deliveryId: "d-work", target: "otto", targetHandle: "otto", state: .waitingOnYou,
+                                        since: now - 5, preview: "Running check", waitingOn: "approval")
+        #expect(macWaits.visible([failed, cancelled, nowWaiting], now: now).map(\.deliveryId) == ["d-work"])
+        #expect(phoneWaits.visible([failed, cancelled, nowWaiting], now: now).map(\.deliveryId) == ["d-work"])
+    }
+
+    @Test func concurrentTeammateWaitDismissalsMergeAcrossDevices() async {
+        let server = SyncFakeServer()
+        let mac = Device("Mac", server: server)
+        let phone = Device("iPhone", server: server)
+        let now: Double = 1_700_200_000
+
+        // First-contact merge: both devices dismissed different rows before ever syncing.
+        let macWaits = TeammateWaitsStore(defaults: mac.defaults)
+        let phoneWaits = TeammateWaitsStore(defaults: phone.defaults)
+        mac.settings.onAdopted = { keys in if keys.contains(TeammateWaitsStore.stateKey) { macWaits.reload() } }
+        phone.settings.onAdopted = { keys in if keys.contains(TeammateWaitsStore.stateKey) { phoneWaits.reload() } }
+        macWaits.dismiss("d-first-mac", state: .failed, now: now)
+        phoneWaits.dismiss("d-first-phone", state: .failed, now: now + 5)
+        mac.start(); phone.start()
+        mac.settings.checkNow(); phone.settings.checkNow()
+        await mac.round()
+        await phone.round()
+        await mac.round()
+
+        #expect(macWaits.dismissed.contains("d-first-mac"))
+        #expect(macWaits.dismissed.contains("d-first-phone"))
+        #expect(phoneWaits.dismissed.contains("d-first-mac"))
+        #expect(phoneWaits.dismissed.contains("d-first-phone"))
+
+        // Rebase merge: both devices dismiss concurrently after a shared baseline, including the same ID at a newer state.
+        macWaits.dismiss("d-rebase-mac", state: .failed, now: now + 100)
+        macWaits.dismiss("d-shared", state: .working, now: now + 100)
+        phoneWaits.dismiss("d-rebase-phone", state: .failed, now: now + 110)
+        phoneWaits.dismiss("d-shared", state: .failed, now: now + 200)
+        mac.clock += 500; phone.clock += 500
+        mac.settings.checkNow(); phone.settings.checkNow()
+        await mac.round()
+        await phone.round()
+        await mac.round()
+
+        for store in [macWaits, phoneWaits] {
+            #expect(store.dismissed.contains("d-rebase-mac"))
+            #expect(store.dismissed.contains("d-rebase-phone"))
+            let sharedFailed = BotDeliveryRow(deliveryId: "d-shared", target: "ivy", targetHandle: "ivy", state: .failed,
+                                              since: now + 150, preview: "Failed")
+            let sharedWorking = BotDeliveryRow(deliveryId: "d-shared", target: "ivy", targetHandle: "ivy", state: .working,
+                                               since: now + 50, preview: "Working")
+            #expect(store.isDismissed(sharedFailed), "newer timestamp dismissal (.failed) must win")
+            #expect(!store.isDismissed(sharedWorking), "older state must not shadow newer state")
+        }
+    }
+
+    @Test func teammateWaitDismissalMergeCapsAtMaxRecords() {
+        var local: [String: Any] = [:]
+        var remote: [String: Any] = [:]
+        for i in 0..<200 {
+            local["loc-\(i)"] = ["state": "failed", "at": Double(1000 + i)]
+            remote["rem-\(i)"] = ["state": "failed", "at": Double(1100 + i)]
+        }
+        let merged = TeammateWaitsStore.mergeEncoded(local, with: remote)
+        #expect(merged.count == TeammateWaitsStore.maxRecords)
+        // Newest remote (1299) and newest local (1199) survive; oldest local (1000) is trimmed.
+        #expect(merged["rem-199"] != nil)
+        #expect(merged["loc-199"] != nil)
+        #expect(merged["loc-0"] == nil)
+    }
 }

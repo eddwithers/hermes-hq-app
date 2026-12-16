@@ -210,9 +210,12 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
 @MainActor final class TeammateWaitsStore {
     static let shared = TeammateWaitsStore()
     private static let legacyKey = "hermes.teammate-waits.dismissed"
-    private static let stateKey = "hermes.teammate-waits.dismissed.v2"
+    nonisolated static let stateKey = "hermes.teammate-waits.dismissed.v2"
+    nonisolated static let maxRecords = 256
+    nonisolated static let didChange = Notification.Name("hermes.teammate-waits.didChange")
+    nonisolated static let sourceUserInfoKey = "source"
 
-    private struct Record {
+    private struct Record: Equatable {
         var state: String
         var at: Double
     }
@@ -223,19 +226,31 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.records = Self.loadRecords(from: defaults)
+    }
+
+    private static func parseRecords(from raw: [String: Any]) -> [String: Record] {
+        var parsed: [String: Record] = [:]
+        for (id, value) in raw where !id.isEmpty {
+            guard let entry = value as? [String: Any],
+                  let state = entry["state"] as? String, !state.isEmpty else { continue }
+            let rawAt = (entry["at"] as? NSNumber)?.doubleValue ?? (entry["at"] as? Double) ?? 0
+            let at = rawAt.isFinite ? rawAt : 0
+            parsed[id] = Record(state: state, at: at)
+        }
+        return parsed
+    }
+
+    private static func loadRecords(from defaults: UserDefaults) -> [String: Record] {
         var loaded: [String: Record] = [:]
-        if let raw = defaults.dictionary(forKey: Self.stateKey) as? [String: [String: Any]] {
-            for (id, entry) in raw where !id.isEmpty {
-                if let state = entry["state"] as? String, !state.isEmpty {
-                    let at = (entry["at"] as? Double) ?? 0
-                    loaded[id] = Record(state: state, at: at)
-                }
-            }
+        if let raw = defaults.dictionary(forKey: Self.stateKey) {
+            loaded = parseRecords(from: raw)
         }
         // Migrate legacy failure-only dismissals cleanly so previously dismissed failures stay hidden.
-        if let dict = defaults.dictionary(forKey: Self.legacyKey) as? [String: Double] {
-            for (id, at) in dict where !id.isEmpty && loaded[id] == nil {
-                loaded[id] = Record(state: BotDeliveryState.failed.rawValue, at: at)
+        if let dict = defaults.dictionary(forKey: Self.legacyKey) {
+            for (id, value) in dict where !id.isEmpty && loaded[id] == nil {
+                let rawAt = (value as? NSNumber)?.doubleValue ?? (value as? Double) ?? 0
+                loaded[id] = Record(state: BotDeliveryState.failed.rawValue, at: rawAt.isFinite ? rawAt : 0)
             }
         } else if let legacy = defaults.stringArray(forKey: Self.legacyKey) {
             let now = Date().timeIntervalSince1970
@@ -243,7 +258,56 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
                 loaded[id] = Record(state: BotDeliveryState.failed.rawValue, at: now - Double(legacy.count - idx))
             }
         }
-        self.records = loaded
+        return loaded
+    }
+
+    private static func trimmed(_ records: [String: Record]) -> [String: Record] {
+        guard records.count > maxRecords else { return records }
+        let newest = records.sorted {
+            if $0.value.at != $1.value.at { return $0.value.at > $1.value.at }
+            return $0.key < $1.key
+        }.prefix(maxRecords)
+        return Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+    }
+
+    /// Merges two encoded `stateKey` dictionaries across devices: keeps dismissals from both sides, prefers the newer
+    /// timestamp when both dismissed the same delivery ID (ties go to `remote` for deterministic convergence), and
+    /// trims to the newest `maxRecords`.
+    nonisolated static func mergeEncoded(_ local: [String: Any], with remote: [String: Any]) -> [String: [String: Any]] {
+        var merged: [String: (state: String, at: Double)] = [:]
+        func ingest(_ raw: [String: Any], preferOnTie: Bool) {
+            for (id, value) in raw where !id.isEmpty {
+                guard let entry = value as? [String: Any],
+                      let state = entry["state"] as? String, !state.isEmpty else { continue }
+                let rawAt = (entry["at"] as? NSNumber)?.doubleValue ?? (entry["at"] as? Double) ?? 0
+                let at = rawAt.isFinite ? rawAt : 0
+                if let existing = merged[id] {
+                    if at > existing.at || (preferOnTie && at == existing.at) {
+                        merged[id] = (state, at)
+                    }
+                } else {
+                    merged[id] = (state, at)
+                }
+            }
+        }
+        ingest(local, preferOnTie: false)
+        ingest(remote, preferOnTie: true)
+        if merged.count > maxRecords {
+            let newest = merged.sorted {
+                if $0.value.at != $1.value.at { return $0.value.at > $1.value.at }
+                return $0.key < $1.key
+            }.prefix(maxRecords)
+            merged = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        return merged.mapValues { ["state": $0.state, "at": $0.at] as [String: Any] }
+    }
+
+    /// Re-reads persisted dismissals after `SettingsSync` adopts changes from another device.
+    func reload() {
+        let next = Self.loadRecords(from: defaults)
+        guard next != records else { return }
+        records = next
+        NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.sourceUserInfoKey: "synced"])
     }
 
     func dismiss(_ deliveryId: String, state: BotDeliveryState = .failed, now: Double = Date().timeIntervalSince1970) {
@@ -251,6 +315,7 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
         if records[deliveryId]?.state == state.rawValue { return }
         records[deliveryId] = Record(state: state.rawValue, at: now)
         trimAndSave()
+        NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.sourceUserInfoKey: "local"])
     }
 
     func dismissAll(_ rows: [BotDeliveryRow], now: Double = Date().timeIntervalSince1970) {
@@ -261,7 +326,10 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
                 changed = true
             }
         }
-        if changed { trimAndSave() }
+        if changed {
+            trimAndSave()
+            NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.sourceUserInfoKey: "local"])
+        }
     }
 
     func isDismissed(_ row: BotDeliveryRow) -> Bool {
@@ -275,10 +343,7 @@ nonisolated struct TeammateWaitsSummary: Sendable, Equatable {
     }
 
     private func trimAndSave() {
-        if records.count > 256 {
-            let newest = records.sorted { $0.value.at > $1.value.at }.prefix(256)
-            records = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
-        }
+        records = Self.trimmed(records)
         let encoded = records.mapValues { ["state": $0.state, "at": $0.at] as [String: Any] }
         defaults.set(encoded, forKey: Self.stateKey)
     }

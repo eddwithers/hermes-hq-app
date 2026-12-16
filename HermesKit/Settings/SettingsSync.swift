@@ -24,6 +24,7 @@ nonisolated enum SyncedSettingKeys {
         "hqn.inAppTips", "hqn.introSplash", "hqn.fileBrowser", "hqn.attachmentLimitMb", "hqn.reactions", "hqn.reactions.touched",
         "hq.chat.toolCallStyle", "hq.chat.toolCallsAfterReply", "hq.chat.showFileChanges", "hq.chat.fileChanges", "hqn.thinkingDrive",
         "hqn.newChatKeyBot", "hqn.newChatKeyMode", "hqn.newChatKeyProject", "hqn.shortcutDefaultBot", "hqn.newChatAsksProject", "hqn.sendWhileBusy", "hqn.composerStyle", "hq.models.waitForCatalog",
+        "hermes.teammate-waits.dismissed.v2",
         // Sounds
         "hqn.completionSoundOn", "hqn.completionSoundVariant",
         // Voice
@@ -312,10 +313,11 @@ nonisolated enum SyncedDefaultsValue {
     // MARK: - 3-Way Collection Merge for Model Lists, Favorites & Presets
 
     private enum CollectionKind {
-        case dataStringList     // UserDefaults Data containing JSON [String] (favorite-models)
-        case arrayStringList    // UserDefaults [String] (folded-providers, favorite-commands)
-        case dataObject         // UserDefaults Data containing JSON [String: Any] (model-presets)
-        case dataRecents        // UserDefaults Data containing JSON [ModelChoice] (recentModels)
+        case dataStringList         // UserDefaults Data containing JSON [String] (favorite-models)
+        case arrayStringList        // UserDefaults [String] (folded-providers, favorite-commands)
+        case dataObject             // UserDefaults Data containing JSON [String: Any] (model-presets)
+        case dataRecents            // UserDefaults Data containing JSON [ModelChoice] (recentModels)
+        case teammateWaitsDismissed // UserDefaults [String: [String: Any]] (hermes.teammate-waits.dismissed.v2)
     }
 
     private static func collectionKind(for syncedKey: String) -> CollectionKind? {
@@ -324,6 +326,7 @@ nonisolated enum SyncedDefaultsValue {
         if syncedKey == "\(CommandFavorites.storageKey)|\(SyncedSettingKeys.accountToken)" { return .arrayStringList }
         if syncedKey == "\(ModelPrefs.presetsKey)|\(SyncedSettingKeys.accountToken)" { return .dataObject }
         if syncedKey == "\(ModelPrefs.recentsKey)|\(SyncedSettingKeys.accountToken)" { return .dataRecents }
+        if syncedKey == TeammateWaitsStore.stateKey { return .teammateWaitsDismissed }
         return nil
     }
 
@@ -384,6 +387,8 @@ nonisolated enum SyncedDefaultsValue {
         case .dataRecents:
             let l = decodeRecents(local), r = decodeRecents(remote)
             return encodeRecents(mergeRecents(primary: l, secondary: r))
+        case .teammateWaitsDismissed:
+            return mergeTeammateWaits(local: local, remote: remote)
         }
     }
 
@@ -413,7 +418,17 @@ nonisolated enum SyncedDefaultsValue {
         case .dataRecents:
             let l = decodeRecents(local), r = decodeRecents(remote)
             return encodeRecents(mergeRecents(primary: l, secondary: r))
+        case .teammateWaitsDismissed:
+            return mergeTeammateWaits(local: local, remote: remote)
         }
+    }
+
+    private func mergeTeammateWaits(local: JSONValue, remote: JSONValue) -> JSONValue {
+        let l = (!local.isNull ? SyncedDefaultsValue.decode(local) as? [String: Any] : nil) ?? [:]
+        let r = (!remote.isNull ? SyncedDefaultsValue.decode(remote) as? [String: Any] : nil) ?? [:]
+        let merged = TeammateWaitsStore.mergeEncoded(l, with: r)
+        guard !merged.isEmpty else { return .null }
+        return SyncedDefaultsValue.encode(merged) ?? .null
     }
 
     private func decodeStringList(_ encoded: JSONValue, asData: Bool) -> [String] {

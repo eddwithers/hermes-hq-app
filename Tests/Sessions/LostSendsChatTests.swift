@@ -171,7 +171,8 @@ struct LostSendsChatTests {
         s.send("two")
         #expect(await waitUntil { s.messages.last?.plainText == "two" && s.messages.last?.error == LiveChatSession.unconfirmedMark })
         let second = try #require(s.messages.last?.id)
-        s.sendAgain(second)
+        let outcome = await s.sendAgain(second)
+        #expect(outcome == .resent)
         #expect(await waitUntil { s.messages.last?.plainText == "two" && s.messages.last?.error == LiveChatSession.unconfirmedMark
             && s.messages.last?.id != second })
         let kept = store.entries(accountId: account, profile: "default", chatId: h.stored)

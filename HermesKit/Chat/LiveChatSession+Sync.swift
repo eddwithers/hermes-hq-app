@@ -1223,6 +1223,7 @@ extension LiveChatSession {
                         if caughtUp { tailSettled(snap) }
                     } else if !turn.busy { turn.idleConfirmed = true }
                 }
+                if caughtUp, hasUnconfirmedSends { scheduleUnconfirmedCheck() }
                 if turn.busy, isLive { armWatchdog() }
                 if turn.busy {
                     drainQueueHead()

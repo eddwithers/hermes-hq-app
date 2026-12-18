@@ -634,6 +634,9 @@ final class LiveChatSession: ChatSessionModel {
     var foreignPromptTask: Task<Void, Never>?
     var reconnectTask: Task<Void, Never>?
     var olderTask: Task<Void, Never>?
+    var unconfirmedCheckTask: Task<Void, Never>?
+    private var unconfirmedCheckOwed = false
+    var sendingAgainIds: Set<String> = []
     var stopTerminalWaiters: [CheckedContinuation<Void, Never>] = []
     /// VOICE: memo sends in flight by their optimistic bubble's id (LiveChatSession+Memo.swift).
     var memoSends: [String: MemoSendContext] = [:]
@@ -732,7 +735,7 @@ final class LiveChatSession: ChatSessionModel {
     isolated deinit {
         AppLog.trace("chat", "chat released \(logIds): rows=\(messages.count), queued=\(queuedMessages.count), busy=\(turn.busy)")
         for task in [openTask, eventTask, connectionTask, interruptTask, watchdogTask, refreshTask, changedPassTask, turnEndTask,
-                     reconnectTask, olderTask, queueDrainTask, firstPageTask, shortTitleTask, automaticTitleSave, typedSteerChain,
+                     reconnectTask, olderTask, unconfirmedCheckTask, queueDrainTask, firstPageTask, shortTitleTask, automaticTitleSave, typedSteerChain,
                      statusRecheck, foreignReadTask, externalWorkTask, steerLookTask, foreignPromptTask, idleProbe, gapRetry, preOpenSends] { task?.cancel() }
         cachePaintTask?.cancel()
         ticker?.invalidate()
@@ -2327,6 +2330,67 @@ final class LiveChatSession: ChatSessionModel {
         if !turn.turnLive && !turn.sawAssistantPayload && !superseded { settleFlags() }
         changes.markState()
         scheduleFlush()
+        scheduleUnconfirmedCheck()
+    }
+
+    var hasUnconfirmedSends: Bool {
+        messages.contains { $0.role == .user && $0.error == Self.unconfirmedMark }
+    }
+
+    private func matchingStoredRowId(for messageId: String, in rows: [JSONValue], excluding: Set<Int> = []) -> Int? {
+        guard let index = indexById[messageId] else { return nil }
+        let message = messages[index]
+        let knownRow = messages[..<index].compactMap(\.rowId).max() ?? 0
+        // [presence] A titled request is stored as the request it stands for, not as its bubble's words.
+        let sentText = LiveChatSession.sentTitles.prompt(forTitle: message.plainText) ?? message.plainText
+        let targetKey = Hydration.userDisplayKey(sentText)
+        return rows.first { row in
+            guard row["role"]?.string == "user", let id = HistoryPage.rowId(row), !excluding.contains(id) else { return false }
+            if let mine = message.rowId { return id == mine }
+            return id > knownRow && Hydration.userDisplayKey(Hydration.displayContent(role: "user", content: row["content"])) == targetKey
+        }.flatMap(HistoryPage.rowId)
+    }
+
+    /// Read-only reconciliation of every "Delivery unconfirmed" bubble against the stored chat (#1257). Never resends.
+    func scheduleUnconfirmedCheck() {
+        guard hasUnconfirmedSends, readSessionId != nil else { return }
+        if unconfirmedCheckTask != nil {
+            unconfirmedCheckOwed = true
+            return
+        }
+        unconfirmedCheckTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                self.unconfirmedCheckOwed = false
+                await self.reconcileUnconfirmedSends()
+                guard self.unconfirmedCheckOwed, self.hasUnconfirmedSends, self.readSessionId != nil else { break }
+            }
+            self?.unconfirmedCheckTask = nil
+        }
+    }
+
+    private func reconcileUnconfirmedSends() async {
+        guard let stored = readSessionId else { return }
+        let candidates = messages.filter { $0.role == .user && $0.error == Self.unconfirmedMark }.map(\.id)
+        guard !candidates.isEmpty else { return }
+        let request = HistoryRequest(storedSessionId: stored, profile: profileParam, limit: 24)
+        guard let (page, _) = try? await HistoryAPI.fetch(client: client, request: request, features: perfFeatures),
+              !Task.isCancelled, readSessionId == stored else { return }
+        var matchedRowIds = Set<Int>()
+        var clearedCount = 0
+        for id in candidates {
+            guard let index = indexById[id], messages[index].role == .user, messages[index].error == Self.unconfirmedMark else { continue }
+            guard let matched = matchingStoredRowId(for: id, in: page.rows, excluding: matchedRowIds) else { continue }
+            matchedRowIds.insert(matched)
+            AppLog.note("send", "send \(AppLog.tag(id)) in \(logIds) found in stored chat (row \(matched)); unconfirmed mark cleared")
+            updateMessage(id) { m in m.error = nil }
+            clearLostSend(id)                            // [sessions-m9]
+            clearedCount += 1
+        }
+        if clearedCount > 0 {
+            changes.markState()
+            scheduleFlush()
+            startRefresh(force: true)
+        }
     }
 
     /// The read-only "Check" for a "Delivery unconfirmed" message (04 §2.5): looks for it in the stored transcript —
@@ -2336,19 +2400,12 @@ final class LiveChatSession: ChatSessionModel {
         guard let stored = readSessionId, let index = indexById[messageId] else { return nil }
         let message = messages[index]
         let knownRow = messages[..<index].compactMap(\.rowId).max() ?? 0
-        // [presence] A titled request is stored as the request it stands for, not as its bubble's words.
-        let sentText = LiveChatSession.sentTitles.prompt(forTitle: message.plainText) ?? message.plainText
         let request = HistoryRequest(storedSessionId: stored, profile: profileParam, limit: 24)
         guard let (page, _) = try? await HistoryAPI.fetch(client: client, request: request, features: perfFeatures) else {
             AppLog.note("send", "check delivery \(AppLog.tag(messageId)): read failed, couldn't tell")
             return nil
         }
-        let found = page.rows.contains { row in
-            guard row["role"]?.string == "user", let id = HistoryPage.rowId(row) else { return false }
-            if let mine = message.rowId { return id == mine }
-            return id > knownRow && Hydration.userDisplayKey(Hydration.displayContent(role: "user", content: row["content"]))
-                == Hydration.userDisplayKey(sentText)                                                             // [attachments]
-        }
+        let found = matchingStoredRowId(for: messageId, in: page.rows) != nil
         AppLog.trace("send", "check delivery \(AppLog.tag(messageId)) in \(logIds): \(found ? "delivered (mark cleared)" : "not in the newest \(page.rows.count) rows") (by \(message.rowId != nil ? "row id" : "text after row \(knownRow)"))")
         if found {
             updateMessage(messageId) { m in m.error = nil }

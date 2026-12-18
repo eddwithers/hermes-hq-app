@@ -1088,4 +1088,221 @@ struct LiveChatSessionTests {
         try? await Task.sleep(for: .milliseconds(200))
         #expect(h.client.restLog.count == before)
     }
+
+    // MARK: Idle unconfirmed delivery & Send Again (#1257)
+
+    enum ReconnectSnapshotCase: String, CaseIterable, Sendable {
+        case runningWithPrompt
+        case runningWithoutPrompt
+        case runningOtherPrompt
+        case turnEnded
+        case runtimeGone
+    }
+
+    /// #1257: `prompt.submit` fails AFTER reconnect has already caught up; stored chat holds the message.
+    /// `markUnconfirmed` reads the stored chat and clears the mark without ever resending.
+    @Test(arguments: ReconnectSnapshotCase.allCases)
+    func lostIdleAckAfterReconnectClearsMarkFromStoredChat(variant: ReconnectSnapshotCase) async throws {
+        let h = try ChatHarness()
+        let baseRows = try ChatFixtures.json("perf-page-latest-24.json")["messages"]?.array ?? []
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        let store = LostSends(base: BotsTest.tempDirectory())
+        s.lostSends = store
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        let promptText = "Check this order status"
+        let rid = try #require(s.runtimeSessionId)
+        let gate = AsyncStream<Void>.makeStream()
+        let resumeReply: JSONValue = [
+            "session_id": "new-rt-1257",
+            "session_key": .string(h.stored),
+            "running": false,
+        ]
+        h.client.onCall { method, _ in
+            switch method {
+            case "prompt.submit":
+                for await _ in gate.stream { break }
+                throw RPCError.connectionLost(method)
+            case "session.activate":
+                switch variant {
+                case .runningWithPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["user": .string(promptText), "assistant": ""]]
+                case .runningWithoutPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["assistant": ""]]
+                case .runningOtherPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["user": "Another turn", "assistant": ""]]
+                case .turnEnded:
+                    return ["session_id": .string(rid), "running": false]
+                case .runtimeGone:
+                    throw RPCError(code: 4001, message: "session not found", data: nil)
+                }
+            case "session.resume":
+                return resumeReply
+            case "session.events.since":
+                return ["events": [], "latest_seq": 10, "truncated": false]
+            default:
+                return [:]
+            }
+        }
+
+        s.send(promptText)
+        #expect(await waitUntil { h.client.calls("prompt.submit").count == 1 })
+
+        // Gateway actually stored the prompt before the socket dropped; reconnect finishes first.
+        let storedRows = baseRows + [["role": "user", "content": .string(promptText), "row_id": 6001, "timestamp": 1_791_586_000]]
+        h.setPage("24", rows: storedRows)
+        await s.reconnect(reason: "gateway.ready")
+
+        // Now the old prompt.submit fails with connectionLost AFTER reconnect already ended.
+        gate.continuation.finish()
+        #expect(await waitUntil {
+            s.unconfirmedCheckTask == nil && !s.hasUnconfirmedSends
+                && s.messages.contains { $0.role == .user && $0.plainText == promptText && $0.error == nil }
+        })
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(store.entries(accountId: h.client.account.id, profile: "default", chatId: h.stored).isEmpty)
+    }
+
+    /// #1257: `prompt.submit` fails BEFORE reconnect while REST is unreachable; reconnect ends and clears the mark.
+    @Test(arguments: ReconnectSnapshotCase.allCases)
+    func lostIdleAckBeforeReconnectClearsMarkWhenReconnectEnds(variant: ReconnectSnapshotCase) async throws {
+        let h = try ChatHarness()
+        let baseRows = try ChatFixtures.json("perf-page-latest-24.json")["messages"]?.array ?? []
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        let store = LostSends(base: BotsTest.tempDirectory())
+        s.lostSends = store
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        let promptText = "Did this land before reconnect"
+        let rid = try #require(s.runtimeSessionId)
+        let restUp = Mutex(false)
+        let storedRows = baseRows + [["role": "user", "content": .string(promptText), "row_id": 6002, "timestamp": 1_791_586_005]]
+        let storedBody: JSONValue = ["session_id": .string(h.stored), "profile": "default", "messages": .array(storedRows),
+                                     "pagination": ["limit": 24, "offset": 0, "order": "latest",
+                                                    "returned": .number(Double(storedRows.count)), "has_more": false]]
+        let storedData = encodeJSON(storedBody)
+        h.client.onRest { _, _ in
+            guard restUp.withLock({ $0 }) else { throw URLError(.networkConnectionLost) }
+            return storedData
+        }
+        let resumeReply: JSONValue = [
+            "session_id": "new-rt-1257-b",
+            "session_key": .string(h.stored),
+            "running": false,
+        ]
+        h.client.onCall { method, _ in
+            switch method {
+            case "prompt.submit":
+                throw RPCError.connectionLost(method)
+            case "session.activate":
+                switch variant {
+                case .runningWithPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["user": .string(promptText), "assistant": ""]]
+                case .runningWithoutPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["assistant": ""]]
+                case .runningOtherPrompt:
+                    return ["session_id": .string(rid), "running": true, "inflight": ["user": "Another turn", "assistant": ""]]
+                case .turnEnded:
+                    return ["session_id": .string(rid), "running": false]
+                case .runtimeGone:
+                    throw RPCError(code: 4007, message: "session no longer live", data: nil)
+                }
+            case "session.resume":
+                return resumeReply
+            case "session.events.since":
+                return ["events": [], "latest_seq": 12, "truncated": false]
+            default:
+                return [:]
+            }
+        }
+
+        s.send(promptText)
+        #expect(await waitUntil { h.lastUser?.error == LiveChatSession.unconfirmedMark && s.unconfirmedCheckTask == nil })
+        #expect(h.client.calls("prompt.submit").count == 1)
+
+        // Link comes back and reconnect runs; stored chat holds the prompt.
+        restUp.withLock { $0 = true }
+        await s.reconnect(reason: "gateway.ready")
+        #expect(await waitUntil {
+            s.unconfirmedCheckTask == nil && !s.hasUnconfirmedSends
+                && s.messages.contains { $0.role == .user && $0.plainText == promptText && $0.error == nil }
+        })
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(store.entries(accountId: h.client.account.id, profile: "default", chatId: h.stored).isEmpty)
+    }
+
+    /// #1257: Send Again checks the stored chat first — never resends when already stored or when the check fails.
+    @Test func sendAgainChecksStoredChatBeforeResending() async throws {
+        let h = try ChatHarness()
+        let baseRows = try ChatFixtures.json("perf-page-latest-24.json")["messages"]?.array ?? []
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        let store = LostSends(base: BotsTest.tempDirectory())
+        s.lostSends = store
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        h.client.onCall { method, _ in
+            if method == "prompt.submit" { throw URLError(.networkConnectionLost) }
+            return [:]
+        }
+        s.send("Do not double send")
+        #expect(await waitUntil { h.lastUser?.error == LiveChatSession.unconfirmedMark && s.unconfirmedCheckTask == nil })
+        let id = try #require(h.lastUser?.id)
+        #expect(h.client.calls("prompt.submit").count == 1)
+
+        // 1. Read fails: nothing is resent and the mark stays.
+        let restUp = Mutex(false)
+        let storedRows = baseRows + [["role": "user", "content": "Do not double send", "row_id": 6010, "timestamp": 1_791_586_020]]
+        let storedBody: JSONValue = ["session_id": .string(h.stored), "profile": "default", "messages": .array(storedRows),
+                                     "pagination": ["limit": 24, "offset": 0, "order": "latest",
+                                                    "returned": .number(Double(storedRows.count)), "has_more": false]]
+        let storedData = encodeJSON(storedBody)
+        h.client.onRest { _, _ in
+            guard restUp.withLock({ $0 }) else { throw URLError(.notConnectedToInternet) }
+            return storedData
+        }
+        #expect(await s.sendAgain(id) == .checkFailed)
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(h.lastUser?.id == id && h.lastUser?.error == LiveChatSession.unconfirmedMark)
+        #expect(store.entries(accountId: h.client.account.id, profile: "default", chatId: h.stored).count == 1)
+
+        // 2. Stored chat already holds the message: mark clears, nothing is resent.
+        restUp.withLock { $0 = true }
+        #expect(await s.sendAgain(id) == .alreadyDelivered)
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(s.messages.first { $0.id == id }?.error == nil)
+        #expect(store.entries(accountId: h.client.account.id, profile: "default", chatId: h.stored).isEmpty)
+    }
+
+    /// #1257: Two identical unconfirmed sends with only one stored row clear at most one bubble.
+    @Test func reconcileMatchesAtMostOneBubblePerStoredRow() async throws {
+        let h = try ChatHarness()
+        let baseRows = try ChatFixtures.json("perf-page-latest-24.json")["messages"]?.array ?? []
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        var first = ChatMessage(id: "local-dup-1", role: .user, parts: [.text("ping")], timestamp: Date(), rowId: nil)
+        first.error = LiveChatSession.unconfirmedMark
+        var second = ChatMessage(id: "local-dup-2", role: .user, parts: [.text("ping")], timestamp: Date(), rowId: nil)
+        second.error = LiveChatSession.unconfirmedMark
+        s.messages.append(contentsOf: [first, second])
+        s.rebuildIndex()
+
+        let storedRows = baseRows + [["role": "user", "content": "ping", "row_id": 6020, "timestamp": 1_791_586_030]]
+        h.setPage("24", rows: storedRows)
+        s.scheduleUnconfirmedCheck()
+        #expect(await waitUntil { s.unconfirmedCheckTask == nil })
+
+        let cleared = s.messages.filter { ($0.id == "local-dup-1" || $0.id == "local-dup-2") && $0.error == nil }
+        let stillMarked = s.messages.filter { ($0.id == "local-dup-1" || $0.id == "local-dup-2") && $0.error == LiveChatSession.unconfirmedMark }
+        #expect(cleared.count == 1)
+        #expect(stillMarked.count == 1)
+    }
 }

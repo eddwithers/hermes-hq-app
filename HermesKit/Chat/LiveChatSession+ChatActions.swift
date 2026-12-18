@@ -22,6 +22,18 @@ nonisolated struct ChatBranchResult: Hashable, Sendable {
     var runtimeId: String?
 }
 
+/// Result of tapping "Send Again" on a "Delivery unconfirmed" bubble (#1257).
+enum SendAgainOutcome: Equatable, Sendable {
+    /// Stored chat already holds the message; the unconfirmed mark was cleared and nothing was resent.
+    case alreadyDelivered
+    /// Stored chat did not hold the message; the old bubble was replaced by a fresh send.
+    case resent
+    /// Stored chat could not be read; the bubble was left untouched and nothing was resent.
+    case checkFailed
+    /// The bubble was missing, no longer unconfirmed, or already being checked.
+    case ignored
+}
+
 /// What the chat screen's menus ask of a chat beyond Rename and Share.
 protocol ChatSessionMoreActions: AnyObject {
     /// The chat's stored id once known (Pin, Archive, Delete and the lists address it).
@@ -41,8 +53,9 @@ protocol ChatSessionMoreActions: AnyObject {
     @discardableResult func edit(_ messageId: String, to text: String, onFailed: @escaping (String) -> Void) -> Bool
     /// Everything after your message removed; it runs again from there (Rewind to Here).
     @discardableResult func rewind(to messageId: String, onFailed: @escaping (String) -> Void) -> Bool
-    /// Your unconfirmed send, sent once more as a new message (its old bubble goes). Delete drops it from the screen.
-    func sendAgain(_ messageId: String)
+    /// Checks the stored chat first: clears the mark if Hermes already holds the message, resends only when
+    /// confirmed absent, and leaves the bubble untouched if the check fails. Delete drops it from the screen.
+    @discardableResult func sendAgain(_ messageId: String) async -> SendAgainOutcome
     func deleteUndelivered(_ messageId: String)
     /// Whether this message can be edited / rewound to: your stored text message (not a voice memo, nothing attached).
     func canRewind(_ messageId: String) -> Bool
@@ -345,15 +358,31 @@ extension LiveChatSession: ChatSessionMoreActions {
 
     // MARK: Send Again / Delete (an unconfirmed send)
 
-    func sendAgain(_ messageId: String) {
-        guard let index = indexById[messageId], messages[index].role == .user, messages[index].error != nil else { return }
-        let text = ChatTranscript.messageText(messages[index])
-        AppLog.trace("send", "send again \(AppLog.tag(messageId)) in \(logIds): unconfirmed bubble replaced by a new send")
-        removeMessage(messageId)
-        clearLostSend(messageId)                        // [sessions-m9]
-        changes.markState()
-        send(text)
-        scheduleFlush()
+    @discardableResult
+    func sendAgain(_ messageId: String) async -> SendAgainOutcome {
+        guard let index = indexById[messageId], messages[index].role == .user, messages[index].error != nil else { return .ignored }
+        guard sendingAgainIds.insert(messageId).inserted else { return .ignored }
+        defer { sendingAgainIds.remove(messageId) }
+        switch await checkDelivery(messageId) {
+        case true?:
+            AppLog.note("send", "send again \(AppLog.tag(messageId)) in \(logIds): already in stored chat; mark cleared, not resent")
+            return .alreadyDelivered
+        case nil:
+            AppLog.note("send", "send again \(AppLog.tag(messageId)) in \(logIds): stored-chat check failed; not resent")
+            return .checkFailed
+        case false?:
+            guard let current = indexById[messageId], messages[current].role == .user, messages[current].error != nil else {
+                return .alreadyDelivered
+            }
+            let text = ChatTranscript.messageText(messages[current])
+            AppLog.trace("send", "send again \(AppLog.tag(messageId)) in \(logIds): unconfirmed bubble replaced by a new send")
+            removeMessage(messageId)
+            clearLostSend(messageId)                        // [sessions-m9]
+            changes.markState()
+            send(text)
+            scheduleFlush()
+            return .resent
+        }
     }
 
     func deleteUndelivered(_ messageId: String) {

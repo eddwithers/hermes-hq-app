@@ -335,7 +335,19 @@ extension ChatMenus {
         case .rewind: confirmRewind(messageId)
         case .retry:
             Haptics.play(.selection)
-            actions.sendAgain(messageId)
+            Task { [weak self] in
+                let outcome = await actions.sendAgain(messageId)
+                guard let self else { return }
+                switch outcome {
+                case .alreadyDelivered:
+                    Haptics.play(.success)
+                case .resent, .ignored:
+                    break
+                case .checkFailed:
+                    Haptics.play(.error)
+                    self.screen?.showNotice("Couldn’t check right now. Try again in a moment.")
+                }
+            }
         case .delete:
             Haptics.play(.warning)
             actions.deleteUndelivered(messageId)

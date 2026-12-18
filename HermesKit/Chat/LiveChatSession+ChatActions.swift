@@ -368,10 +368,24 @@ extension LiveChatSession: ChatSessionMoreActions {
             AppLog.note("send", "send again \(AppLog.tag(messageId)) in \(logIds): already in stored chat; mark cleared, not resent")
             return .alreadyDelivered
         case nil:
+            guard indexById[messageId] != nil else {
+                let canonical = canonicalId(messageId)
+                if let existing = indexById[canonical], messages[existing].role == .user, messages[existing].error == nil {
+                    return .alreadyDelivered
+                }
+                return .ignored
+            }
             AppLog.note("send", "send again \(AppLog.tag(messageId)) in \(logIds): stored-chat check failed; not resent")
             return .checkFailed
         case false?:
-            guard let current = indexById[messageId], messages[current].role == .user, messages[current].error != nil else {
+            guard let current = indexById[messageId] else {
+                let canonical = canonicalId(messageId)
+                if let existing = indexById[canonical], messages[existing].role == .user, messages[existing].error == nil {
+                    return .alreadyDelivered
+                }
+                return .ignored
+            }
+            guard messages[current].role == .user, messages[current].error != nil else {
                 return .alreadyDelivered
             }
             let text = ChatTranscript.messageText(messages[current])

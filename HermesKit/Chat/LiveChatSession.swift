@@ -2337,15 +2337,31 @@ final class LiveChatSession: ChatSessionModel {
         messages.contains { $0.role == .user && $0.error == Self.unconfirmedMark }
     }
 
+    private func fetchHistoryReaching(knownRow: Int, stored: String) async -> HistoryPage? {
+        let request = HistoryRequest(storedSessionId: stored, profile: profileParam, limit: 24)
+        guard var (page, _) = try? await HistoryAPI.fetch(client: client, request: request, features: perfFeatures) else {
+            return nil
+        }
+        if knownRow > 0, page.possiblyTruncated,
+           (page.rows.compactMap(HistoryPage.rowId).min() ?? 0) > knownRow {
+            page = (await extendBack(page, stored: stored, until: { ($0.compactMap(HistoryPage.rowId).min() ?? 0) <= knownRow })).page
+        }
+        return page
+    }
+
     private func matchingStoredRowId(for messageId: String, in rows: [JSONValue], excluding: Set<Int> = []) -> Int? {
         guard let index = indexById[messageId] else { return nil }
         let message = messages[index]
         let knownRow = messages[..<index].compactMap(\.rowId).max() ?? 0
+        var taken = excluding
+        for (i, other) in messages.enumerated() where i != index {
+            if let rowId = other.rowId { taken.insert(rowId) }
+        }
         // [presence] A titled request is stored as the request it stands for, not as its bubble's words.
         let sentText = LiveChatSession.sentTitles.prompt(forTitle: message.plainText) ?? message.plainText
         let targetKey = Hydration.userDisplayKey(sentText)
         return rows.first { row in
-            guard row["role"]?.string == "user", let id = HistoryPage.rowId(row), !excluding.contains(id) else { return false }
+            guard row["role"]?.string == "user", let id = HistoryPage.rowId(row), !taken.contains(id) else { return false }
             if let mine = message.rowId { return id == mine }
             return id > knownRow && Hydration.userDisplayKey(Hydration.displayContent(role: "user", content: row["content"])) == targetKey
         }.flatMap(HistoryPage.rowId)
@@ -2370,19 +2386,25 @@ final class LiveChatSession: ChatSessionModel {
 
     private func reconcileUnconfirmedSends() async {
         guard let stored = readSessionId else { return }
-        let candidates = messages.filter { $0.role == .user && $0.error == Self.unconfirmedMark }.map(\.id)
+        let candidates = messages.enumerated()
+            .filter { $0.element.role == .user && $0.element.error == Self.unconfirmedMark }
+            .map { (id: $0.element.id, knownRow: messages[..<$0.offset].compactMap(\.rowId).max() ?? 0) }
         guard !candidates.isEmpty else { return }
-        let request = HistoryRequest(storedSessionId: stored, profile: profileParam, limit: 24)
-        guard let (page, _) = try? await HistoryAPI.fetch(client: client, request: request, features: perfFeatures),
+        let targetKnownRow = candidates.map(\.knownRow).filter { $0 > 0 }.min() ?? 0
+        guard let page = await fetchHistoryReaching(knownRow: targetKnownRow, stored: stored),
               !Task.isCancelled, readSessionId == stored else { return }
         var matchedRowIds = Set<Int>()
         var clearedCount = 0
-        for id in candidates {
+        for candidate in candidates {
+            let id = candidate.id
             guard let index = indexById[id], messages[index].role == .user, messages[index].error == Self.unconfirmedMark else { continue }
             guard let matched = matchingStoredRowId(for: id, in: page.rows, excluding: matchedRowIds) else { continue }
             matchedRowIds.insert(matched)
             AppLog.note("send", "send \(AppLog.tag(id)) in \(logIds) found in stored chat (row \(matched)); unconfirmed mark cleared")
-            updateMessage(id) { m in m.error = nil }
+            updateMessage(id) { m in
+                m.error = nil
+                if m.rowId == nil { m.rowId = matched }
+            }
             clearLostSend(id)                            // [sessions-m9]
             clearedCount += 1
         }
@@ -2400,20 +2422,38 @@ final class LiveChatSession: ChatSessionModel {
         guard let stored = readSessionId, let index = indexById[messageId] else { return nil }
         let message = messages[index]
         let knownRow = messages[..<index].compactMap(\.rowId).max() ?? 0
-        let request = HistoryRequest(storedSessionId: stored, profile: profileParam, limit: 24)
-        guard let (page, _) = try? await HistoryAPI.fetch(client: client, request: request, features: perfFeatures) else {
+        guard let page = await fetchHistoryReaching(knownRow: knownRow, stored: stored) else {
             AppLog.note("send", "check delivery \(AppLog.tag(messageId)): read failed, couldn't tell")
             return nil
         }
-        let found = matchingStoredRowId(for: messageId, in: page.rows) != nil
-        AppLog.trace("send", "check delivery \(AppLog.tag(messageId)) in \(logIds): \(found ? "delivered (mark cleared)" : "not in the newest \(page.rows.count) rows") (by \(message.rowId != nil ? "row id" : "text after row \(knownRow)"))")
-        if found {
-            updateMessage(messageId) { m in m.error = nil }
+        guard readSessionId == stored, let currentIndex = indexById[messageId] else { return nil }
+        // Reserve stored rows for any earlier unconfirmed bubbles in transcript order so checking a later
+        // identical message cannot steal a single stored row belonging to an earlier twin (#1257).
+        var reserved = Set<Int>()
+        for earlier in messages[..<currentIndex] where earlier.role == .user && earlier.error == Self.unconfirmedMark {
+            if let matched = matchingStoredRowId(for: earlier.id, in: page.rows, excluding: reserved) {
+                reserved.insert(matched)
+            }
+        }
+        let matched = matchingStoredRowId(for: messageId, in: page.rows, excluding: reserved)
+        if let matched {
+            AppLog.trace("send", "check delivery \(AppLog.tag(messageId)) in \(logIds): delivered (row \(matched), mark cleared) (by \(message.rowId != nil ? "row id" : "text after row \(knownRow)"))")
+            updateMessage(messageId) { m in
+                m.error = nil
+                if m.rowId == nil { m.rowId = matched }
+            }
             clearLostSend(messageId)                    // [sessions-m9]
             scheduleFlush()
             startRefresh(force: true)
+            return true
         }
-        return found
+        if knownRow > 0, page.possiblyTruncated,
+           (page.rows.compactMap(HistoryPage.rowId).min() ?? 0) > knownRow {
+            AppLog.note("send", "check delivery \(AppLog.tag(messageId)): history did not reach row \(knownRow), couldn't tell")
+            return nil
+        }
+        AppLog.trace("send", "check delivery \(AppLog.tag(messageId)) in \(logIds): not in the newest \(page.rows.count) rows (by \(message.rowId != nil ? "row id" : "text after row \(knownRow)"))")
+        return false
     }
 
     // MARK: Stop (04 §5, §5.6)

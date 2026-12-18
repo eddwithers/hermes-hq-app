@@ -1304,5 +1304,123 @@ struct LiveChatSessionTests {
         let stillMarked = s.messages.filter { ($0.id == "local-dup-1" || $0.id == "local-dup-2") && $0.error == LiveChatSession.unconfirmedMark }
         #expect(cleared.count == 1)
         #expect(stillMarked.count == 1)
+        #expect(cleared.first?.rowId == 6020)
+        // Checking the remaining twin must not re-match row 6020 already claimed by the first twin.
+        #expect(await s.checkDelivery("local-dup-2") == false)
+    }
+
+    /// #1257: Tapping Send Again on the second of two identical unconfirmed bubbles must not steal the single
+    /// stored row belonging to the first bubble.
+    @Test func sendAgainOnSecondTwinDoesNotStealFirstTwinsStoredRow() async throws {
+        let h = try ChatHarness()
+        let baseRows = try ChatFixtures.json("perf-page-latest-24.json")["messages"]?.array ?? []
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        var first = ChatMessage(id: "local-twin-1", role: .user, parts: [.text("ping")], timestamp: Date(), rowId: nil)
+        first.error = LiveChatSession.unconfirmedMark
+        var second = ChatMessage(id: "local-twin-2", role: .user, parts: [.text("ping")], timestamp: Date(), rowId: nil)
+        second.error = LiveChatSession.unconfirmedMark
+        s.messages.append(contentsOf: [first, second])
+        s.rebuildIndex()
+
+        let storedRows = baseRows + [["role": "user", "content": "ping", "row_id": 6025, "timestamp": 1_791_586_040]]
+        h.setPage("24", rows: storedRows)
+        h.client.onCall { method, _ in
+            if method == "prompt.submit" { return ["status": "streaming", "user_row_id": 6026] }
+            return [:]
+        }
+
+        #expect(await s.sendAgain("local-twin-2") == .resent)
+        #expect(await waitUntil { h.client.calls("prompt.submit").count == 1 })
+        #expect(await s.checkDelivery("local-twin-1") == true)
+        #expect(s.messages.first { $0.id == "local-twin-1" }?.rowId == 6025)
+    }
+
+    /// #1257: A delivered prompt pushed past the latest 24 rows by tool steps is found via extendBack,
+    /// and fails closed (.checkFailed) if extendBack cannot reach back to knownRow.
+    @Test func checkDeliveryAndSendAgainReachPast24ToolRows() async throws {
+        let h = try ChatHarness()
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        let store = LostSends(base: BotsTest.tempDirectory())
+        s.lostSends = store
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        h.client.onCall { method, _ in
+            if method == "prompt.submit" { throw URLError(.networkConnectionLost) }
+            return [:]
+        }
+        let promptText = "Run the full diagnostic suite"
+        s.send(promptText)
+        #expect(await waitUntil { h.lastUser?.error == LiveChatSession.unconfirmedMark && s.unconfirmedCheckTask == nil })
+        let id = try #require(h.lastUser?.id)
+        let knownRow = try #require(s.messages.dropLast().compactMap(\.rowId).max())
+
+        let promptRowId = knownRow + 1
+        var allTurnRows: [JSONValue] = [
+            ["role": "user", "content": .string(promptText), "row_id": .number(Double(promptRowId)), "timestamp": 1_791_586_100],
+        ]
+        for step in 1...25 {
+            allTurnRows.append([
+                "role": "assistant",
+                "content": .string("step \(step)"),
+                "row_id": .number(Double(promptRowId + step)),
+                "timestamp": .number(Double(1_791_586_100 + step)),
+            ])
+        }
+        let latest24 = Array(allTurnRows.suffix(24))
+        let olderSlice = Array(allTurnRows.prefix(3))
+        let latestData = encodeJSON([
+            "session_id": .string(h.stored), "profile": "default", "messages": .array(latest24),
+            "pagination": ["limit": 24, "offset": 0, "order": "latest", "returned": 24, "has_more": true],
+        ])
+        let olderData = encodeJSON([
+            "session_id": .string(h.stored), "profile": "default", "messages": .array(olderSlice),
+            "pagination": ["limit": 121, "offset": 23, "order": "latest", "returned": .number(Double(olderSlice.count)), "has_more": false],
+        ])
+
+        // 1. Older page fails: latest 24 rows don't reach knownRow -> fail closed (.checkFailed), never double-send.
+        let olderAvailable = Mutex(false)
+        h.client.onRest { _, query in
+            let offset = Int(query.first { $0.name == "offset" }?.value ?? "0") ?? 0
+            if offset == 0 { return latestData }
+            guard olderAvailable.withLock({ $0 }) else { throw URLError(.networkConnectionLost) }
+            return olderData
+        }
+        #expect(await s.sendAgain(id) == .checkFailed)
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(s.messages.first { $0.id == id }?.error == LiveChatSession.unconfirmedMark)
+
+        // 2. Older page succeeds: extendBack reaches promptRowId -> cleared as .alreadyDelivered, never double-send.
+        olderAvailable.withLock { $0 = true }
+        #expect(await s.sendAgain(id) == .alreadyDelivered)
+        #expect(h.client.calls("prompt.submit").count == 1)
+        #expect(s.messages.first { $0.id == id }?.error == nil)
+        #expect(s.messages.first { $0.id == id }?.rowId == promptRowId)
+        #expect(store.entries(accountId: h.client.account.id, profile: "default", chatId: h.stored).isEmpty)
+    }
+
+    /// #1257: Deleting an unconfirmed bubble while Send Again's check is in flight returns .ignored, not .alreadyDelivered.
+    @Test func sendAgainReturnsIgnoredWhenDeletedDuringCheck() async throws {
+        let h = try ChatHarness()
+        try h.setPage("24", "perf-page-latest-24.json")
+        let s = h.make()
+        #expect(await h.open())
+        _ = await waitUntil { s.olderTask == nil }
+
+        var lost = ChatMessage(id: "local-del-1", role: .user, parts: [.text("Cancel me")], timestamp: Date(), rowId: nil)
+        lost.error = LiveChatSession.unconfirmedMark
+        s.messages.append(lost)
+        s.rebuildIndex()
+
+        let task = Task { await s.sendAgain("local-del-1") }
+        s.deleteUndelivered("local-del-1")
+        let outcome = await task.value
+        #expect(outcome == .ignored)
+        #expect(h.client.calls("prompt.submit").isEmpty)
     }
 }

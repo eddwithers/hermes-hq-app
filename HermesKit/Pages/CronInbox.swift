@@ -129,6 +129,8 @@ final class CronInboxStore {
     private(set) var unreadCount: Int = 0
     /// False until the backend answers `inbox.list`; resets to false on `-32601` (hide UI without error).
     private(set) var supported: Bool = false
+    /// True once the backend explicitly answers `-32601` (older gateway without Cron Inbox).
+    private(set) var unsupported: Bool = false
     private(set) var loading: Bool = false
     private(set) var loadError: String?
 
@@ -158,11 +160,13 @@ final class CronInboxStore {
             switch outcome {
             case .unsupported:
                 supported = false
+                unsupported = true
                 items = []
                 unreadCount = 0
                 loadError = nil
             case .page(let page):
                 supported = true
+                unsupported = false
                 loadError = nil
                 applyPage(page)
             }
@@ -170,6 +174,100 @@ final class CronInboxStore {
             guard gen == listGeneration else { return }
             loadError = error.localizedDescription
         }
+    }
+
+    /// Fans out `inbox.list` across every profile in `profiles` (multi-bot gateways), merging by `deliveredAt` descending.
+    func refresh(profiles: [String], limit: Int = CronInboxAPI.defaultLimit) async {
+        var unique: [String] = []
+        for raw in profiles {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (trimmed.isEmpty || trimmed == "all") ? "default" : trimmed
+            if !unique.contains(id) { unique.append(id) }
+        }
+        if unique.isEmpty { unique = ["default"] }
+        if unique.count == 1 {
+            await refresh(profile: unique[0] == "default" ? nil : unique[0], limit: limit)
+            return
+        }
+
+        listGeneration += 1
+        let gen = listGeneration
+        loading = true
+        onChange?()
+        defer {
+            if gen == listGeneration {
+                loading = false
+                onChange?()
+            }
+        }
+
+        let client = self.client
+        var results: [String: Result<CronInboxAPI.ListOutcome, Error>] = [:]
+        await withChildTasks(of: (String, Result<CronInboxAPI.ListOutcome, Error>).self) { group in
+            for profile in unique {
+                group.addTask {
+                    let arg: String? = profile == "default" ? nil : profile
+                    let outcome = await Result.of { try await CronInboxAPI.list(client: client, profile: arg, limit: limit) }
+                    return (profile, outcome)
+                }
+            }
+            while let (profile, result) = await group.next() {
+                results[profile] = result
+            }
+        }
+        guard gen == listGeneration else { return }
+
+        var pages: [CronInboxPage] = []
+        var sawUnsupported = false
+        var firstError: Error?
+        for profile in unique {
+            switch results[profile] {
+            case .success(.page(let page)):
+                pages.append(page)
+            case .success(.unsupported):
+                sawUnsupported = true
+            case .failure(let error):
+                if firstError == nil { firstError = error }
+            case nil:
+                break
+            }
+        }
+
+        if pages.isEmpty {
+            if sawUnsupported && firstError == nil {
+                supported = false
+                unsupported = true
+                items = []
+                unreadCount = 0
+                loadError = nil
+            } else if let firstError {
+                loadError = firstError.localizedDescription
+            }
+            return
+        }
+
+        var mergedItems: [CronInboxItem] = []
+        var seenIds = Set<String>()
+        var totalUnread = 0
+        for page in pages {
+            var dupUnread = 0
+            for item in page.items {
+                if seenIds.insert(item.sessionId).inserted {
+                    mergedItems.append(item)
+                } else if item.unread {
+                    dupUnread += 1
+                }
+            }
+            totalUnread += max(0, page.unreadCount - dupUnread)
+        }
+        mergedItems.sort {
+            if $0.deliveredAt != $1.deliveredAt { return $0.deliveredAt > $1.deliveredAt }
+            return $0.sessionId < $1.sessionId
+        }
+        supported = true
+        unsupported = false
+        loadError = nil
+        applyPage(CronInboxPage(items: mergedItems, unreadCount: totalUnread))
     }
 
     /// Optimistically update unread state, write `inbox.read`, and roll back if the RPC fails.

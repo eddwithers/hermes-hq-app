@@ -10,41 +10,127 @@ extension MorePages {
             let store = CronInboxStore(client: context.client)
             final class Box { weak var controller: CronInboxViewController? }
             let box = Box()
-            let controller = CronInboxViewController.makeForTab(store: store) { item in
+            let controller = CronInboxViewController.makeForTab(
+                store: store,
+                profilesProvider: { MorePages.context?.botChoices.map(\.id) ?? context.botChoices.map(\.id) },
+                botName: { MorePages.context?.botName($0) ?? context.botName($0) }
+            ) { item in
                 MorePages.openChat(CronInboxAPI.sessionSummary(for: item), on: box.controller?.navigationController)
             }
             box.controller = controller
+            controller.triggerRefresh()
             return controller
         }
     }
 }
 
-final class CronInboxViewController: UIHostingController<CronInboxView> {
+final class CronInboxViewController: UIHostingController<CronInboxView>, KeyRefreshing {
+    private let store: CronInboxStore
+    private let profile: String?
+    private let profilesProvider: (() -> [String])?
+    private var tracksRootTabBadge = false
+
     /// Builds an Inbox controller whose `store.onChange` keeps the tab-bar unread badge in sync
     /// when hosted as the root of a dedicated bottom tab (leaving parent tabs untouched when pushed).
-    static func makeForTab(store: CronInboxStore, onOpen: @escaping (CronInboxItem) -> Void) -> CronInboxViewController {
-        let controller = CronInboxViewController(store: store, profile: nil, onOpen: onOpen)
-        store.onChange = { [weak controller, weak store] in
-            guard let controller, let store,
-                  let nav = controller.navigationController,
-                  nav.viewControllers.first === controller else { return }
-            let badge = BadgeMath.backTitle(store.unreadCount)
-            if nav.tabBarItem.badgeValue != badge {
-                nav.tabBarItem.badgeValue = badge
-                (controller.tabBarController as? MainTabController)?.badgeChanged()
-            }
+    static func makeForTab(
+        store: CronInboxStore,
+        profilesProvider: (() -> [String])? = nil,
+        botName: ((String) -> String)? = nil,
+        onOpen: @escaping (CronInboxItem) -> Void
+    ) -> CronInboxViewController {
+        let controller = CronInboxViewController(
+            store: store,
+            profile: nil,
+            profilesProvider: profilesProvider,
+            botName: botName,
+            onOpen: onOpen
+        )
+        controller.tracksRootTabBadge = true
+        store.onChange = { [weak controller] in
+            controller?.syncTabBadgeAndAvailability()
         }
         return controller
     }
 
-    init(store: CronInboxStore, profile: String?, onOpen: @escaping (CronInboxItem) -> Void) {
-        super.init(rootView: CronInboxView(store: store, profile: profile, onOpen: onOpen))
+    init(
+        store: CronInboxStore,
+        profile: String?,
+        profilesProvider: (() -> [String])? = nil,
+        botName: ((String) -> String)? = nil,
+        onOpen: @escaping (CronInboxItem) -> Void
+    ) {
+        self.store = store
+        self.profile = profile
+        self.profilesProvider = profilesProvider
+        super.init(rootView: CronInboxView(
+            store: store,
+            profile: profile,
+            profilesProvider: profilesProvider,
+            botName: botName,
+            onOpen: onOpen
+        ))
         title = "Inbox"
         navigationItem.largeTitleDisplayMode = .never
     }
 
     @MainActor @preconcurrency required dynamic init?(coder aDecoder: NSCoder) {
         fatalError("init(coder:) is not used")
+    }
+
+    override func willMove(toParent parent: UIViewController?) {
+        super.willMove(toParent: parent)
+        if let nav = parent as? UINavigationController {
+            syncTabBadgeAndAvailability(in: nav)
+        }
+    }
+
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        syncTabBadgeAndAvailability()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncTabBadgeAndAvailability()
+    }
+
+    func syncTabBadge() {
+        syncTabBadgeAndAvailability()
+    }
+
+    func triggerRefresh() {
+        let store = self.store
+        let profile = self.profile
+        let profiles = self.profilesProvider?()
+        Task {
+            if let profiles, !profiles.isEmpty {
+                await store.refresh(profiles: profiles)
+            } else {
+                await store.refresh(profile: profile)
+            }
+        }
+    }
+
+    var keyRefresh: (() -> Void)? {
+        { [weak self] in self?.triggerRefresh() }
+    }
+
+    private func syncTabBadgeAndAvailability(in explicitNav: UINavigationController? = nil) {
+        if tracksRootTabBadge {
+            if store.unsupported {
+                MorePages.noteRead("inbox", error: RPCError(code: -32601, message: "Method not found"))
+            } else if store.supported {
+                MorePages.noteRead("inbox", error: nil)
+            }
+        }
+        guard tracksRootTabBadge,
+              let nav = explicitNav ?? navigationController,
+              nav.viewControllers.first === self || nav.viewControllers.isEmpty else { return }
+        let badge = BadgeMath.backTitle(store.unreadCount)
+        if nav.tabBarItem.badgeValue != badge {
+            nav.tabBarItem.badgeValue = badge
+            (tabBarController as? MainTabController)?.badgeChanged()
+        }
     }
 }
 
@@ -56,6 +142,8 @@ struct CronInboxView: View {
 
     let store: CronInboxStore
     let profile: String?
+    var profilesProvider: (() -> [String])? = nil
+    var botName: ((String) -> String)? = nil
     let onOpen: (CronInboxItem) -> Void
 
     @State private var filter: Filter = .all
@@ -64,6 +152,19 @@ struct CronInboxView: View {
         switch filter {
         case .all: store.items
         case .unread: store.items.filter(\.unread)
+        }
+    }
+
+    private var showBotLabel: Bool {
+        guard let profiles = profilesProvider?() else { return false }
+        return Set(profiles).count > 1
+    }
+
+    private func refreshList() async {
+        if let profiles = profilesProvider?(), !profiles.isEmpty {
+            await store.refresh(profiles: profiles)
+        } else {
+            await store.refresh(profile: profile)
         }
     }
 
@@ -90,6 +191,18 @@ struct CronInboxView: View {
                     }
                     .padding(.vertical, dp(6))
                 }
+            } else if store.unsupported {
+                Section {
+                    VStack(alignment: .leading, spacing: dp(6)) {
+                        Text(MoreWire.notAvailableTitle)
+                            .font(Font.hq(.headline))
+                            .foregroundStyle(Color.hqLabel)
+                        Text(MoreWire.notAvailableBody("Inbox"))
+                            .font(Font.hq(.footnote))
+                            .foregroundStyle(Color.hqLabel2)
+                    }
+                    .padding(.vertical, dp(8))
+                }
             } else if visible.isEmpty {
                 Section {
                     VStack(alignment: .leading, spacing: dp(6)) {
@@ -113,7 +226,7 @@ struct CronInboxView: View {
                             }
                             onOpen(item)
                         } label: {
-                            CronInboxRow(item: item)
+                            CronInboxRow(item: item, botLabel: showBotLabel ? (botName?(item.profile) ?? item.profile) : nil)
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button(item.unread ? "Mark Read" : "Mark Unread") {
@@ -134,10 +247,10 @@ struct CronInboxView: View {
         }
         .settingsList()
         .refreshable {
-            await store.refresh(profile: profile)
+            await refreshList()
         }
         .task {
-            await store.refresh(profile: profile)
+            await refreshList()
         }
         .accessibilityIdentifier("cron-inbox.list")
     }
@@ -145,6 +258,7 @@ struct CronInboxView: View {
 
 private struct CronInboxRow: View {
     let item: CronInboxItem
+    var botLabel: String? = nil
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -175,6 +289,11 @@ private struct CronInboxRow: View {
                         Text("Running")
                             .font(Font.hq(.caption2, weight: .semibold))
                             .foregroundStyle(Color.hqLabel2)
+                    } else if let botLabel, !botLabel.isEmpty {
+                        Text(botLabel)
+                            .font(Font.hq(.caption2))
+                            .foregroundStyle(Color.hqLabel2)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if !timeLabel.isEmpty {

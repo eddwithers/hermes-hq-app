@@ -542,6 +542,7 @@ final class PagesTabs {
         if openClaw { OCLookBar.stylePinnedPage(page) }
         nav.tabBarItem = UITabBarItem(title: row.title, image: tabImage(row), tag: placeTag(row.id))
         nav.tabBarItem.accessibilityIdentifier = "tab-page-\(row.id)"
+        if let inbox = page as? CronInboxViewController { inbox.syncTabBadge() }
         return nav
     }
 
@@ -622,7 +623,7 @@ final class PagesTabs {
     /// Hermes-only More row IDs that must never appear when connected to or disconnected from an OpenClaw gateway.
     private static let openClawExcludedMoreRowIDs: Set<String> = [
         "marketplace", "capabilities", "connectors", ComposioRow.id, "passwords", "shopping", PluginCatalogEntry.gbrainRowID,
-        "kanban", "artifacts", "pinned", QuickTileStore.rowID, "inbox",
+        "kanban", "artifacts", "pinned", QuickTileStore.rowID,
     ]
 
     /// Every More row, the ones that are tabs now too (More search, Settings › Tabs).
@@ -789,6 +790,13 @@ final class PagesTabs {
 
     // MARK: Events and lifecycle
 
+    private func refreshInboxPages() {
+        (pageNavs["inbox"]?.viewControllers.first as? CronInboxViewController)?.triggerRefresh()
+        if let top = moreNav?.topViewController as? CronInboxViewController {
+            top.triggerRefresh()
+        }
+    }
+
     private func watchEvents(_ client: any GatewayClient) {
         let events = client.events(matching: ["cron.changed", "tasks.changed", "gateway.ready"])
         eventsTask = Task { [weak self] in
@@ -797,11 +805,13 @@ final class PagesTabs {
                 switch event.type {
                 case "cron.changed":
                     self.jobsStore?.cronChanged()
+                    self.refreshInboxPages()
                 case "tasks.changed":
                     TasksHub.tasksChanged(for: self.account)
                 case "gateway.ready":
                     let changeEvents = event.payload["change_events"]?.bool ?? false
                     self.jobsStore?.gatewayReady(changeEvents: changeEvents)
+                    self.refreshInboxPages()
                     self.madeKanban?.gatewayReady()
                     self.madeArtifacts?.gatewayReady()
                     TasksHub.gatewayReady(for: self.account)
@@ -847,6 +857,7 @@ final class PagesTabs {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.jobsStore?.appDidBecomeActive()
+                self.refreshInboxPages()
                 self.showJobsTab()   // [jobs-badge] a job may have turned overdue while the app was away
                 self.madeKanban?.appDidBecomeActive()
                 if self.lastProbe.map({ Date().timeIntervalSince($0) > 600 }) ?? true { Task { await self.probe() } }

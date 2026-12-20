@@ -104,6 +104,7 @@ struct Hermes0236CronInboxTests {
         let store = CronInboxStore(client: client)
         await store.refresh()
         #expect(!store.supported)
+        #expect(store.unsupported)
         #expect(store.items.isEmpty)
         #expect(store.unreadCount == 0)
         #expect(store.loadError == nil)
@@ -216,6 +217,14 @@ struct Hermes0236CronInboxTests {
         _ = await store.setRead(sessionId: "s-1", read: true)
         #expect(tabNav.tabBarItem.badgeValue == nil)
 
+        // Cold-launch race: refresh finishes before UINavigationController wraps the root VC.
+        state.unread = true
+        let preStore = CronInboxStore(client: client)
+        let preVC = CronInboxViewController.makeForTab(store: preStore) { _ in }
+        await preStore.refresh()
+        let preNav = UINavigationController(rootViewController: preVC)
+        #expect(preNav.tabBarItem.badgeValue == "1")
+
         // When pushed on top of another root VC (e.g. More or Jobs), must not overwrite the parent tab's badge.
         state.unread = true
         let pushedStore = CronInboxStore(client: client)
@@ -225,6 +234,94 @@ struct Hermes0236CronInboxTests {
         parentNav.pushViewController(pushedVC, animated: false)
         await pushedStore.refresh()
         #expect(parentNav.tabBarItem.badgeValue == "7")
+    }
+
+    @Test @MainActor func multiBotFanOutMergesByDeliveredAtDeduplicatesAndPreservesProfiles() async {
+        nonisolated final class Capture: @unchecked Sendable {
+            nonisolated(unsafe) var readProfiles: [String: String?] = [:]
+        }
+        let capture = Capture()
+        let client = OfflineCapableFakeClient()
+        client.rpcHandler = { method, params in
+            if method == "inbox.list" {
+                let profile = params["profile"]?.string ?? "default"
+                if profile == "default" {
+                    return .object([
+                        "items": .array([
+                            .object([
+                                "session_id": .string("s-default"),
+                                "job_id": .string("j-1"),
+                                "job_name": .string("Default Brief"),
+                                "delivered_at": .number(1_760_000_100),
+                                "preview": .string("From default"),
+                                "unread": .bool(true),
+                                "running": .bool(false),
+                            ]),
+                        ]),
+                        "unread_count": .number(1),
+                    ])
+                }
+                if profile == "ops" {
+                    return .object([
+                        "items": .array([
+                            .object([
+                                "session_id": .string("s-ops"),
+                                "job_id": .string("j-2"),
+                                "job_name": .string("Ops Watch"),
+                                "delivered_at": .number(1_760_000_200),
+                                "preview": .string("From ops"),
+                                "unread": .bool(true),
+                                "running": .bool(false),
+                            ]),
+                            .object([
+                                "session_id": .string("s-default"),
+                                "job_id": .string("j-1"),
+                                "job_name": .string("Default Brief"),
+                                "delivered_at": .number(1_760_000_100),
+                                "preview": .string("Dup"),
+                                "unread": .bool(true),
+                                "running": .bool(false),
+                            ]),
+                        ]),
+                        "unread_count": .number(2),
+                    ])
+                }
+                throw RPCError(code: -32601, message: "Method not found")
+            }
+            if method == "inbox.read" {
+                let sid = params["session_id"]?.string ?? ""
+                capture.readProfiles[sid] = params["profile"]?.string
+                return .object(["session_id": .string(sid), "unread": .bool(!(params["read"]?.bool ?? true))])
+            }
+            return .object([:])
+        }
+
+        let store = CronInboxStore(client: client)
+        await store.refresh(profiles: ["default", "ops", "legacy"])
+        #expect(store.supported)
+        #expect(!store.unsupported)
+        #expect(store.items.map(\.sessionId) == ["s-ops", "s-default"])
+        #expect(store.items.map(\.profile) == ["ops", "default"])
+        #expect(store.unreadCount == 2)
+
+        _ = await store.setRead(sessionId: "s-ops", read: true)
+        #expect(capture.readProfiles["s-ops"] == "ops")
+        #expect(store.unreadCount == 1)
+    }
+
+    @Test @MainActor func multiBotFanOutAllUnsupportedSetsUnsupportedFlag() async {
+        let client = OfflineCapableFakeClient()
+        client.rpcHandler = { method, _ in
+            if method == "inbox.list" { throw RPCError(code: -32601, message: "Method not found") }
+            return .object([:])
+        }
+        let store = CronInboxStore(client: client)
+        await store.refresh(profiles: ["default", "ops"])
+        #expect(!store.supported)
+        #expect(store.unsupported)
+        #expect(store.items.isEmpty)
+        #expect(store.unreadCount == 0)
+        #expect(store.loadError == nil)
     }
 }
 

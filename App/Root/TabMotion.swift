@@ -293,6 +293,7 @@ enum TabMotion {
         case "rectangle.3.group", "rectangle.3.group.fill": return .tiles
         case "apple.terminal", "apple.terminal.fill", "terminal", "terminal.fill": return .terminal
         case "checklist", "checklist.checked": return .checklist   // [tasks]
+        case "tray", "tray.fill", "tray.full", "tray.full.fill": return .bag   // [v0.23.6] Cron Inbox tab
         case "bag", "bag.fill": return .bag   // [marketplace-row]
         case "app.connected.to.app.below.fill": return .bag   // [composio-row] Composio: lifts and swings as the bag does
         case "key", "key.fill": return .bag   // [passwords-page] Passwords had no motion as a tab (TabMotionTests failed on main)

@@ -66,7 +66,8 @@ nonisolated enum TabChoice: Hashable, Sendable {
                                    "openclaw-systems", "openclaw-custodian", "openclaw-meetings", "openclaw-profile", "openclaw-debug", "openclaw-live",
                                    "openclaw-workboard", "openclaw-dreaming", "openclaw-skill-workshop", "openclaw-dashboards", "openclaw-activity", "openclaw-labs",
                                    "shopping", "openclaw-questions", "openclaw-memory-import",
-                                   PluginCatalogEntry.gbrainRowID]
+                                   PluginCatalogEntry.gbrainRowID,
+                                   "inbox"]
     /// [favorites-retired] A page that is gone → the page its stored tab (key or tag) now opens. Owner 2026-11-22: the
     /// Quick Actions page replaces Favorites.
     static let retired = ["favorites": "quick-actions"]

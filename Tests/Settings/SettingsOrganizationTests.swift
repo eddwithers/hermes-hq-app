@@ -14,7 +14,7 @@ import UIKit
         func ordered(_ group: String) -> [String] {
             (pages[group] ?? []).sorted { $0.order < $1.order }.map(\.id)
         }
-        #expect(ordered("workspace") == ["tasks"])
+        #expect(ordered("workspace") == ["tasks", "inbox"])
         #expect(ordered("files") == ["files", "review", "terminal"])
         #expect(ordered("channels") == ["profiles", "messaging", "import-sessions"])
         #expect(ordered("apps") == [PluginCatalogEntry.gbrainRowID, "webhooks"])

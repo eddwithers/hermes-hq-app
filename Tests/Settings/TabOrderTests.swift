@@ -112,8 +112,16 @@ import Testing
         let brain = TabChoice.page(PluginCatalogEntry.gbrainRowID)
         #expect(brain.tag == TabChoice.page("openclaw-memory-import").tag + 1)
         #expect(!TabOrder.defaultTabs.contains(brain))
+        let inbox = TabChoice.page("inbox")
+        #expect(inbox.tag == brain.tag + 1)
+        #expect(TabChoice(tag: inbox.tag) == inbox)
+        #expect(TabChoice(key: "page.inbox") == inbox)
+        #expect(!TabOrder.defaultTabs.contains(inbox))
+        #expect(TabOrderPage.fallback("inbox").title == "Inbox")
+        #expect(TabOrderPage.fallback("inbox").symbol == "tray")
+        #expect(!MorePages.openClawPageIDs.contains("inbox"))
         let saved = defaults()
-        let tabs: [TabChoice] = [.main(.sessions), brain, files]
+        let tabs: [TabChoice] = [.main(.sessions), brain, inbox, files]
         #expect(TabOrder.set(tabs, in: saved))
         #expect(TabOrder.tabs(in: saved) == tabs)
     }

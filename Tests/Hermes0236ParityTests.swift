@@ -12,6 +12,7 @@
 
 import Foundation
 import Testing
+import UIKit
 @testable import HermesHQNative
 
 // MARK: - Helpers
@@ -173,6 +174,57 @@ struct Hermes0236CronInboxTests {
         let runningSummary = CronInboxAPI.sessionSummary(for: store.items[0])
         #expect(runningSummary.source == "cron_inbox")
         #expect(runningSummary.isRunning == true)
+    }
+
+    @Test @MainActor func inboxMoreFactoryRegistersTabChoiceAndUpdatesRootTabBadgeOnly() async throws {
+        MorePages.install()
+        #expect(MorePages.pages.contains { $0.id == "inbox" && $0.title == "Inbox" })
+        #expect(MorePages.factories["inbox"] != nil)
+        #expect(TabChoice.pageIDs.contains("inbox"))
+        #expect(TabMotion.kind(of: try #require(TabIcons.barSymbol("tray"))) != nil)
+        #expect(TabMotion.kind(of: try #require(TabIcons.barSymbol("tray.fill"))) != nil)
+
+        nonisolated final class UnreadState: @unchecked Sendable { nonisolated(unsafe) var unread = true }
+        let state = UnreadState()
+        let client = OfflineCapableFakeClient()
+        client.rpcHandler = { method, params in
+            if method == "inbox.list" {
+                let isUnread = state.unread
+                let item: [String: JSONValue] = [
+                    "session_id": .string("s-1"),
+                    "job_id": .string("j-1"),
+                    "job_name": .string("Morning Digest"),
+                    "delivered_at": .number(1_760_000_000),
+                    "preview": .string("Ready"),
+                    "unread": .bool(isUnread),
+                    "running": .bool(false),
+                ]
+                return .object(["items": .array([.object(item)]), "unread_count": .number(isUnread ? 1 : 0)])
+            }
+            if method == "inbox.read" {
+                state.unread = !(params["read"]?.bool ?? true)
+                return .object(["session_id": .string("s-1"), "unread": .bool(state.unread)])
+            }
+            return .object([:])
+        }
+
+        let store = CronInboxStore(client: client)
+        let rootVC = CronInboxViewController.makeForTab(store: store) { _ in }
+        let tabNav = UINavigationController(rootViewController: rootVC)
+        await store.refresh()
+        #expect(tabNav.tabBarItem.badgeValue == "1")
+        _ = await store.setRead(sessionId: "s-1", read: true)
+        #expect(tabNav.tabBarItem.badgeValue == nil)
+
+        // When pushed on top of another root VC (e.g. More or Jobs), must not overwrite the parent tab's badge.
+        state.unread = true
+        let pushedStore = CronInboxStore(client: client)
+        let pushedVC = CronInboxViewController.makeForTab(store: pushedStore) { _ in }
+        let parentNav = UINavigationController(rootViewController: UIViewController())
+        parentNav.tabBarItem.badgeValue = "7"
+        parentNav.pushViewController(pushedVC, animated: false)
+        await pushedStore.refresh()
+        #expect(parentNav.tabBarItem.badgeValue == "7")
     }
 }
 

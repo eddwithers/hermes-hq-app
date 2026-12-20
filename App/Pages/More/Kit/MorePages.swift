@@ -60,6 +60,9 @@ enum MorePages {
         // [tasks] The shared task list (docs/tasks.md): first in Workspace.
         Page(id: "tasks", title: "Tasks", symbol: "checklist", tile: 0xFF9F0A, section: "workspace", header: "Workspace", order: 5,
              keywords: ["tasks", "to do", "todo", "reminders", "checklist", "list"]),
+        // [v0.23.6] Cron Inbox (`inbox.list` / `inbox.read`): scheduled job deliveries as a More page / optional tab.
+        Page(id: "inbox", title: "Inbox", symbol: "tray.fill", tile: 0x0A84FF, section: "workspace", header: "Workspace", order: 10,
+             keywords: ["inbox", "deliveries", "scheduled", "cron", "unread", "briefings", "runs"]),
         Page(id: "terminal", title: "Terminal", symbol: "apple.terminal.fill", tile: 0x48484A, section: "files", header: "Files & Terminal", order: 30,
              keywords: ["terminal", "shell", "command line", "console", "ssh", "bash", "zsh"]),   // [terminal]
         Page(id: "command-center", title: CommandCenterNames.page, symbol: "gauge.with.dots.needle.67percent", tile: 0x636366,
@@ -120,6 +123,8 @@ enum MorePages {
         installTerminal()   // [terminal]
 
         installTasks()   // [tasks]
+
+        installInbox()   // [v0.23.6] Cron Inbox
 
         for page in pages {
             PagesTabs.appendMoreRows(key: "morepages." + page.id, section: page.section, header: page.header, order: page.order) {
@@ -262,6 +267,7 @@ enum MorePages {
         "spawn-tree": { _ = try await $0.call("delegation.status", .object([:]), timeout: .seconds(15)) },
         "import-sessions": { _ = try await $0.call("session.foreign.list", .object(["limit": 1]), timeout: .seconds(60)) },
         "star-map": { try await present($0, "/api/learning/graph") },
+        "inbox": { _ = try await $0.call("inbox.list", .object(["limit": .number(1)]), timeout: .seconds(15)) },
     ]
 
     /// A probe's GET: an empty answer (`{}`, as a Hermes without the route may give) is the page not being there, as the

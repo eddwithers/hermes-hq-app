@@ -4,7 +4,39 @@
 import SwiftUI
 import UIKit
 
+extension MorePages {
+    static func installInbox() {
+        factories["inbox"] = { context in
+            let store = CronInboxStore(client: context.client)
+            final class Box { weak var controller: CronInboxViewController? }
+            let box = Box()
+            let controller = CronInboxViewController.makeForTab(store: store) { item in
+                MorePages.openChat(CronInboxAPI.sessionSummary(for: item), on: box.controller?.navigationController)
+            }
+            box.controller = controller
+            return controller
+        }
+    }
+}
+
 final class CronInboxViewController: UIHostingController<CronInboxView> {
+    /// Builds an Inbox controller whose `store.onChange` keeps the tab-bar unread badge in sync
+    /// when hosted as the root of a dedicated bottom tab (leaving parent tabs untouched when pushed).
+    static func makeForTab(store: CronInboxStore, onOpen: @escaping (CronInboxItem) -> Void) -> CronInboxViewController {
+        let controller = CronInboxViewController(store: store, profile: nil, onOpen: onOpen)
+        store.onChange = { [weak controller, weak store] in
+            guard let controller, let store,
+                  let nav = controller.navigationController,
+                  nav.viewControllers.first === controller else { return }
+            let badge = BadgeMath.backTitle(store.unreadCount)
+            if nav.tabBarItem.badgeValue != badge {
+                nav.tabBarItem.badgeValue = badge
+                (controller.tabBarController as? MainTabController)?.badgeChanged()
+            }
+        }
+        return controller
+    }
+
     init(store: CronInboxStore, profile: String?, onOpen: @escaping (CronInboxItem) -> Void) {
         super.init(rootView: CronInboxView(store: store, profile: profile, onOpen: onOpen))
         title = "Inbox"

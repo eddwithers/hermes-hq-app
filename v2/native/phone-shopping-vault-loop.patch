@@ -1,0 +1,188 @@
+diff --git a/App/Settings/SettingsScreens.swift b/App/Settings/SettingsScreens.swift
+index cb015fc..26fc53f 100644
+--- a/App/Settings/SettingsScreens.swift
++++ b/App/Settings/SettingsScreens.swift
+@@ -91,6 +91,18 @@ enum KanbanTabOverride: String, CaseIterable, Identifiable {
+         navigation?.pushViewController(controller, animated: true)
+     }
+ 
++    /// Pops back to an existing instance of `type` already on the navigation stack instead of pushing a duplicate loop
++    /// (for example Passwords ↔ Shopping & Payments). If `type` is already on top, stays put.
++    func pushOrPop<T: UIViewController>(_ type: T.Type, make: () -> T) {
++        if let navigation, let existing = navigation.viewControllers.last(where: { $0 is T }) {
++            if navigation.topViewController !== existing {
++                navigation.popToViewController(existing, animated: navigation.view.window != nil)
++            }
++            return
++        }
++        push(make())
++    }
++
+     /// The controller to present alerts and sheets from.
+     var presenter: UIViewController? { navigation?.topViewController ?? navigation }
+ }
+diff --git a/App/Settings/SettingsNavigator.swift b/App/Settings/SettingsNavigator.swift
+index 3cf22e6..31f46b9 100644
+--- a/App/Settings/SettingsNavigator.swift
++++ b/App/Settings/SettingsNavigator.swift
+@@ -93,8 +93,8 @@ enum SettingsNavigator {
+             }
+         case "providers": router.push("Providers", ProvidersPageView(router: router))
+         case "keys": router.push("Keys", KeysPageView(router: router))
+-        case "vault": router.push(PasswordsPageController(router: router))   // [passwords-page] the page More › Passwords opens
+-        case "shopping": router.push(ShoppingPaymentsPageController(router: router))   // [shopping-payments] Stripe Link + Shop Pay
++        case "vault": router.pushOrPop(PasswordsPageController.self) { PasswordsPageController(router: router) }   // [passwords-page] the page More › Passwords opens
++        case "shopping": router.pushOrPop(ShoppingPaymentsPageController.self) { ShoppingPaymentsPageController(router: router) }   // [shopping-payments] Stripe Link + Shop Pay
+         case ComposioRow.id:   // [composio-row] the page More › Composio opens; on the Mac it lives in Capabilities (Back goes there)
+             if CapabilitiesHubView.showsComposio {
+                 router.push([CapabilitiesHubController(services: services, settingsPage: true), ConnectAppsScreens.makeRoot(services: services)])
+diff --git a/App/Settings/Config/VaultBillingPages.swift b/App/Settings/Config/VaultBillingPages.swift
+index ea1bb23..e568366 100644
+--- a/App/Settings/Config/VaultBillingPages.swift
++++ b/App/Settings/Config/VaultBillingPages.swift
+@@ -328,11 +328,15 @@ struct VaultEditor: View {
+     @State private var pending: VaultChange?
+     @State private var visible = false
+ 
+-    init(model: VaultModel, item: VaultItem? = nil, done: @escaping () -> Void) {
++    nonisolated static func normalizedKind(_ kind: String) -> String {
++        ["login", "payment", "address"].contains(kind) ? kind : "login"
++    }
++
++    init(model: VaultModel, item: VaultItem? = nil, defaultKind: String = "login", done: @escaping () -> Void) {
+         self.model = model
+         self.item = item
+         self.done = done
+-        _kind = State(initialValue: item?.kind ?? "login")
++        _kind = State(initialValue: item?.kind ?? Self.normalizedKind(defaultKind))
+         _label = State(initialValue: item?.label ?? "")
+         _origin = State(initialValue: item?.origin ?? "")
+         _method = State(initialValue: item?.identifierType ?? "auto")
+diff --git a/App/Settings/Config/PasswordsPage.swift b/App/Settings/Config/PasswordsPage.swift
+index 4c33334..7764400 100644
+--- a/App/Settings/Config/PasswordsPage.swift
++++ b/App/Settings/Config/PasswordsPage.swift
+@@ -101,6 +101,7 @@ final class PasswordsPageController: UIHostingController<HQScaledRoot<PasswordsP
+         super.viewWillAppear(animated)
+         // Pushed from More's row, its router learns the stack it is on here (as the gateway card's page).
+         if router.navigation == nil { router.navigation = navigationController }
++        if vault.loaded { Task { await vault.load() } }
+     }
+ 
+     private func add() { PasswordsPageView.openEditor(vault, router: router) }
+@@ -121,10 +122,10 @@ struct PasswordsPageView: View {
+     /// This device's Composio key, read when the page shows (the last four characters only).
+     @State private var composio: (saved: Bool, hint: String) = (false, "")
+ 
+-    static func openEditor(_ model: VaultModel, router: SettingsRouter, item: VaultItem? = nil) {
++    static func openEditor(_ model: VaultModel, router: SettingsRouter, item: VaultItem? = nil, defaultKind: String = "login") {
+         guard !model.readOnly, item?.editable != false else { return }
+         let title = item.map { "Edit \($0.kindTitle)" } ?? "Add to Vault"
+-        let editor = VaultEditor(model: model, item: item) { [weak router] in
++        let editor = VaultEditor(model: model, item: item, defaultKind: defaultKind) { [weak router] in
+             router?.navigation?.popViewController(animated: true)
+         }
+         router.push(title, editor)
+diff --git a/App/Settings/Config/ShoppingPaymentsPage.swift b/App/Settings/Config/ShoppingPaymentsPage.swift
+index c950fa1..1fdf60b 100644
+--- a/App/Settings/Config/ShoppingPaymentsPage.swift
++++ b/App/Settings/Config/ShoppingPaymentsPage.swift
+@@ -280,6 +280,7 @@ final class ShoppingPaymentsPageController: UIHostingController<HQScaledRoot<Sho
+     override func viewWillAppear(_ animated: Bool) {
+         super.viewWillAppear(animated)
+         if router.navigation == nil { router.navigation = navigationController }
++        if model.vault.loaded { Task { await model.vault.load() } }
+     }
+ 
+     override func viewDidDisappear(_ animated: Bool) {
+@@ -503,6 +504,14 @@ struct ShoppingPaymentsPageView: View {
+                 SettingsNavigator.openRoot("vault", router: router)
+             }
+             .accessibilityIdentifier("shopping.vault")
++            if model.vault.api != nil, !model.readOnly {
++                Button {
++                    PasswordsPageView.openEditor(model.vault, router: router, defaultKind: "payment")
++                } label: {
++                    SettingsRowLabel(title: "Add Card or Address…", systemImage: "plus")
++                }
++                .accessibilityIdentifier("shopping.vault.add")
++            }
+         } header: { HQSectionLabel {
+             Text("Browser Vault")
+         } } footer: { HQSectionFooter {
+diff --git a/Tests/Settings/ShoppingPaymentsTests.swift b/Tests/Settings/ShoppingPaymentsTests.swift
+index 533e4d3..78e7318 100644
+--- a/Tests/Settings/ShoppingPaymentsTests.swift
++++ b/Tests/Settings/ShoppingPaymentsTests.swift
+@@ -72,4 +72,71 @@ import UIKit
+         #expect(MoreSearch.pageKeywords["shopping"]?.contains("stripe link") == true)
+         #expect(MoreSearch.pageKeywords["shopping"]?.contains("shop pay") == true)
+     }
++
++    @Test func openingVaultFromShoppingPopsBackToExistingPasswordsInsteadOfLooping() {
++        let services = FakeAppServices()
++        let root = UIViewController()
++        let navigation = UINavigationController(rootViewController: root)
++        let router = SettingsRouter(services: services, navigation: navigation)
++
++        SettingsNavigator.openRoot("vault", router: router)
++        #expect(navigation.viewControllers.count == 2)
++        let passwords = navigation.topViewController as? PasswordsPageController
++        #expect(passwords != nil)
++
++        SettingsNavigator.openRoot("shopping", router: router)
++        #expect(navigation.viewControllers.count == 3)
++        #expect(navigation.topViewController is ShoppingPaymentsPageController)
++
++        // Tapping "Saved Cards & Addresses" inside Shopping & Payments pops back to Passwords instead of pushing a loop.
++        SettingsNavigator.openRoot("vault", router: router)
++        #expect(navigation.viewControllers.count == 2)
++        #expect(navigation.topViewController === passwords)
++
++        // Opening vault again while already on top does not push a duplicate.
++        SettingsNavigator.openRoot("vault", router: router)
++        #expect(navigation.viewControllers.count == 2)
++        #expect(navigation.topViewController === passwords)
++    }
++
++    @Test func openingShoppingFromPasswordsPopsBackToExistingShoppingInsteadOfLooping() {
++        let services = FakeAppServices()
++        let root = UIViewController()
++        let navigation = UINavigationController(rootViewController: root)
++        let router = SettingsRouter(services: services, navigation: navigation)
++
++        SettingsNavigator.openRoot("shopping", router: router)
++        #expect(navigation.viewControllers.count == 2)
++        let shopping = navigation.topViewController as? ShoppingPaymentsPageController
++        #expect(shopping != nil)
++
++        SettingsNavigator.openRoot("vault", router: router)
++        #expect(navigation.viewControllers.count == 3)
++        #expect(navigation.topViewController is PasswordsPageController)
++
++        // Tapping "Shopping & Payments" inside Passwords pops back to Shopping instead of pushing a loop.
++        SettingsNavigator.openRoot("shopping", router: router)
++        #expect(navigation.viewControllers.count == 2)
++        #expect(navigation.topViewController === shopping)
++    }
++
++    @Test func vaultEditorNormalizesDefaultKindAndRespectsReadOnly() {
++        #expect(VaultEditor.normalizedKind("payment") == "payment")
++        #expect(VaultEditor.normalizedKind("address") == "address")
++        #expect(VaultEditor.normalizedKind("login") == "login")
++        #expect(VaultEditor.normalizedKind("unknown") == "login")
++
++        let services = FakeAppServices()
++        let navigation = UINavigationController(rootViewController: UIViewController())
++        let router = SettingsRouter(services: services, navigation: navigation)
++
++        let readOnlyModel = VaultModel(api: nil, readOnly: true)
++        PasswordsPageView.openEditor(readOnlyModel, router: router, defaultKind: "payment")
++        #expect(navigation.viewControllers.count == 1)
++
++        let writableModel = VaultModel(api: nil, readOnly: false)
++        PasswordsPageView.openEditor(writableModel, router: router, defaultKind: "payment")
++        #expect(navigation.viewControllers.count == 2)
++        #expect(navigation.topViewController?.title == "Add to Vault")
++    }
+ }

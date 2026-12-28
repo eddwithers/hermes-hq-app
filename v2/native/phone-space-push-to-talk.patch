@@ -1,0 +1,670 @@
+diff --git a/HermesKit/Layout/KeyRules.swift b/HermesKit/Layout/KeyRules.swift
+index 953dac39..fba6d289 100644
+--- a/HermesKit/Layout/KeyRules.swift
++++ b/HermesKit/Layout/KeyRules.swift
+@@ -137,3 +137,32 @@ nonisolated enum TabShortcut {
+         return tags.indices.filter { !picked.contains($0) && (numbersMore || tags[$0] != HQTab.more.rawValue) }
+     }
+ }
++
++/// Hardware keyboard Spacebar Push-to-Talk on iPad/iPhone: holding bare Spacebar while no text input, control,
++/// browser view, Find bar or modal sheet has focus drives the composer's mic hold-and-release gesture.
++nonisolated enum SpacePushToTalkRule {
++    /// Only unmodified Spacebar (Caps Lock allowed); never steals ⌘Space, ⌃Space, ⌥Space or ⇧Space.
++    static func isPlainSpacebar(isSpacebar: Bool, hasBlockingModifier: Bool) -> Bool {
++        isSpacebar && !hasBlockingModifier
++    }
++
++    static func shouldStart(
++        hasChat: Bool,
++        keyWindow: Bool,
++        voiceAvailable: Bool,
++        composerReady: Bool,
++        textInputFocused: Bool,
++        controlFocused: Bool,
++        webViewFocused: Bool,
++        findActive: Bool,
++        sheetPresented: Bool,
++        promptCoversComposer: Bool,
++        talkLive: Bool,
++        alreadyActive: Bool
++    ) -> Bool {
++        hasChat && keyWindow && voiceAvailable && composerReady
++            && !textInputFocused && !controlFocused && !webViewFocused
++            && !findActive && !sheetPresented && !promptCoversComposer
++            && !talkLive && !alreadyActive
++    }
++}
+diff --git a/App/Chat/Voice/ChatVoiceHost.swift b/App/Chat/Voice/ChatVoiceHost.swift
+index 7141c209..fadfbd07 100644
+--- a/App/Chat/Voice/ChatVoiceHost.swift
++++ b/App/Chat/Voice/ChatVoiceHost.swift
+@@ -22,6 +22,8 @@ import UIKit
+     /// Which voice mode owns the current mic gesture (frozen on touch-down so changing settings mid-hold can't split it).
+     private enum ActiveMic { case memo, dictate }
+     private var activeMic: ActiveMic?
++    /// True while a hardware keyboard Spacebar hold owns the current mic gesture.
++    private(set) var isSpacePushToTalkHeld = false
+     private(set) var isOnScreen = false
+     private var appearedAt: CFTimeInterval = 0
+     private var pendingTip: MemoTip?
+@@ -83,6 +85,7 @@ import UIKit
+         screen.view.addSubview(overlay)
+         // [talk] Back from the background with a reply still running: the screen is kept awake again (§10.2).
+         NotificationCenter.default.addObserver(self, selector: #selector(appCameBack), name: UIScene.willEnterForegroundNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(appLeaving), name: UIScene.willDeactivateNotification, object: nil)
+         if let linked {
+             guard linked.linkedReadOnlyReason == nil, linked.linkedMemoAllowed != nil else { return }
+             screen.attachments?.plusMenu.register(.memo) { [weak self] in
+@@ -104,17 +107,11 @@ import UIKit
+         composer.micMode = micMode
+         let mic = composer.mic
+         mic.onDown = { [weak self] in
+-            guard let self else { return }
+-            if self.micMode == .dictate && TalkMenus.dictate != nil {
+-                self.activeMic = .dictate
+-                self.dictation.micDown(a11y: false)
+-            } else {
+-                self.activeMic = .memo
+-                self.micDown(a11y: false)
+-            }
++            guard let self, !self.isSpacePushToTalkHeld else { return }
++            self.beginMicHold()
+         }
+         mic.onMove = { [weak self] dx, dy in
+-            guard let self else { return }
++            guard let self, !self.isSpacePushToTalkHeld else { return }
+             switch self.activeMic {
+             case .dictate:
+                 self.dictation.micMove(dx: dx, dy: dy)
+@@ -126,32 +123,12 @@ import UIKit
+             }
+         }
+         mic.onUp = { [weak self] in
+-            guard let self else { return }
+-            let mode = self.activeMic
+-            self.activeMic = nil
+-            switch mode {
+-            case .dictate:
+-                self.dictation.micUp()
+-            case .memo:
+-                guard self.controller.isTarget(self) else { return }
+-                self.controller.input(.up(at: CACurrentMediaTime() * 1000))
+-            case nil:
+-                break
+-            }
++            guard let self, !self.isSpacePushToTalkHeld else { return }
++            self.endMicHold()
+         }
+         mic.onCancel = { [weak self] in
+-            guard let self else { return }
+-            let mode = self.activeMic
+-            self.activeMic = nil
+-            switch mode {
+-            case .dictate:
+-                self.dictation.micCancel()
+-            case .memo:
+-                guard self.controller.isTarget(self) else { return }
+-                self.controller.input(.pointerCancel)
+-            case nil:
+-                break
+-            }
++            guard let self, !self.isSpacePushToTalkHeld else { return }
++            self.cancelMicHold()
+         }
+         mic.onAccessibilityOpen = { [weak self] in
+             guard let self else { return }
+@@ -217,6 +194,11 @@ import UIKit
+     func screenLeft() {
+         guard isOnScreen else { return }
+         isOnScreen = false
++        #if !targetEnvironment(macCatalyst)
++        SpacePushToTalk.cancelIfActive(host: self)
++        #else
++        clearSpacePushToTalkHold()
++        #endif
+         refreshTurnHold()   // [talk]
+         tipTimer?.invalidate()
+         tipTimer = nil
+@@ -237,6 +219,11 @@ import UIKit
+     /// recording (or waiting in review) must not go on out of sight: it is kept as this chat's draft chip, as when the
+     /// chat is left, and shows above the field when the dock goes.
+     func composerCovered() {
++        #if !targetEnvironment(macCatalyst)
++        SpacePushToTalk.cancelIfActive(host: self)
++        #else
++        clearSpacePushToTalkHold()
++        #endif
+         if isAvailable { dictation.composerGone() }   // [talk] nor does a dictation (3x-talk §8)
+         guard controller.isActive(for: self) else { return }
+         tipTimer?.invalidate()
+@@ -320,6 +307,96 @@ import UIKit
+     }
+ 
+     @objc private func appCameBack() { refreshTurnHold(again: true) }
++    @objc private func appLeaving() {
++        #if !targetEnvironment(macCatalyst)
++        SpacePushToTalk.cancelIfActive(host: self)
++        #endif
++    }
++
++    private func beginMicHold() {
++        if micMode == .dictate && TalkMenus.dictate != nil {
++            activeMic = .dictate
++            dictation.micDown(a11y: false)
++        } else {
++            activeMic = .memo
++            micDown(a11y: false)
++        }
++    }
++
++    private func endMicHold() {
++        let mode = activeMic
++        activeMic = nil
++        switch mode {
++        case .dictate:
++            dictation.micUp()
++        case .memo:
++            guard controller.isTarget(self) else { return }
++            controller.input(.up(at: CACurrentMediaTime() * 1000))
++        case nil:
++            break
++        }
++    }
++
++    private func cancelMicHold() {
++        let mode = activeMic
++        activeMic = nil
++        switch mode {
++        case .dictate:
++            dictation.micCancel()
++        case .memo:
++            guard controller.isTarget(self) else { return }
++            controller.input(.pointerCancel)
++        case nil:
++            break
++        }
++    }
++
++    var spacePushToTalkVoiceAvailable: Bool {
++        linked != nil ? (linked?.linkedReadOnlyReason == nil && linked?.linkedMemoAllowed != nil) : isAvailable
++    }
++
++    var spacePushToTalkComposerReady: Bool {
++        guard let composer else { return false }
++        return isOnScreen && composer.micAvailable && composer.isEnabled && composer.viewOnlyReason == nil
++            && !composer.memoActive && !composer.dictating && composer.memoChip == nil
++    }
++
++    var spacePushToTalkAlreadyActive: Bool {
++        activeMic != nil || isSpacePushToTalkHeld
++    }
++
++    @discardableResult
++    func spacePushToTalkBegan() -> Bool {
++        if isSpacePushToTalkHeld { return true }
++        guard spacePushToTalkVoiceAvailable && spacePushToTalkComposerReady && !spacePushToTalkAlreadyActive else {
++            return false
++        }
++        isSpacePushToTalkHeld = true
++        composer?.mic.pressed = true
++        beginMicHold()
++        return true
++    }
++
++    func spacePushToTalkEnded() {
++        guard isSpacePushToTalkHeld else { return }
++        isSpacePushToTalkHeld = false
++        composer?.mic.pressed = false
++        endMicHold()
++    }
++
++    func spacePushToTalkCancelled() {
++        guard isSpacePushToTalkHeld else { return }
++        isSpacePushToTalkHeld = false
++        composer?.mic.pressed = false
++        cancelMicHold()
++    }
++
++    func clearSpacePushToTalkHold() {
++        guard isSpacePushToTalkHeld else { return }
++        isSpacePushToTalkHeld = false
++        activeMic = nil
++        composer?.mic.pressed = false
++    }
+     /// Read Aloud is offered on replies of a chat that can talk (not in a room).
+     var talkReadsAloud: Bool { isAvailable && talk.allowsTalk }
+     func talkReadButton(rowId: String) -> ReadAloudCenter.Button? { talkReadsAloud ? reader.button(forRow: rowId) : nil }
+diff --git a/App/Chat/ChatViewController.swift b/App/Chat/ChatViewController.swift
+index 2284249d..e27f6944 100644
+--- a/App/Chat/ChatViewController.swift
++++ b/App/Chat/ChatViewController.swift
+@@ -8519,6 +8519,21 @@ extension ChatViewController: TalkPillAnchoring {
+             break
+         }
+     }
++
++    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesBegan(presses)
++        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
++    }
++
++    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesEnded(presses)
++        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
++    }
++
++    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesCancelled(presses)
++        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
++    }
+     #endif
+ }
+ 
+diff --git a/App/Root/KeyCommands.swift b/App/Root/KeyCommands.swift
+index c370deaa..75ae8770 100644
+--- a/App/Root/KeyCommands.swift
++++ b/App/Root/KeyCommands.swift
+@@ -2067,7 +2067,16 @@ extension AppDelegate {
+         if let file = KeyCommands.fileInFront { escapeInFileWindow(file); return }   // [mac-files]
+         if let tasksWin = KeyCommands.tasksInFront { escapeInTasksWindow(tasksWin); return }   // [mac-tasks-window]
+         #endif
++        #if !targetEnvironment(macCatalyst)
++        if SpacePushToTalk.isActive {
++            SpacePushToTalk.cancelActive()
++            return
++        }
++        #endif
+         if let controller = ChatMenuBar.visibleDictation {
++            #if !targetEnvironment(macCatalyst)
++            SpacePushToTalk.clearActive()
++            #endif
+             controller.cancel()
+             return
+         }
+@@ -2113,6 +2122,9 @@ extension AppDelegate {
+         case .closeDrawer:
+             root.chatOnShow?.drawer?.close()   // [composer-drawers] the words stay; the next keystroke may open it again
+         case .cancelRecording:
++            #if !targetEnvironment(macCatalyst)
++            SpacePushToTalk.clearActive()
++            #endif
+             // The recorder's own delete: it asks first when the take is long enough to matter.
+             MemoController.shared.input(.delete)
+         case .cancelSearch:
+@@ -2329,6 +2341,211 @@ extension KanbanBoardListController: ListPaneContent {}
+ }
+ #endif
+ 
++#if !targetEnvironment(macCatalyst)
++/// Hardware keyboard Spacebar Push-to-Talk on iPad/iPhone: holding bare Spacebar when no text input, focused
++/// control (including iPad UIFocusSystem / Full Keyboard Access), web view, Find bar or modal sheet has focus
++/// drives `ChatVoiceHost`'s mic hold-and-release gesture (Voice Memo or Dictate, matching Mic Button mode).
++@MainActor enum SpacePushToTalk {
++    private static weak var activeHost: ChatVoiceHost?
++    #if DEBUG
++    private static var activeHook = false
++
++    /// Test seams (Debug only): nil in production (routes directly to `ChatMenuBar.chat?.voice`).
++    static var beginOverride: (() -> Bool)?
++    static var endOverride: (() -> Void)?
++    static var cancelOverride: (() -> Void)?
++    #endif
++
++    static var isActive: Bool {
++        #if DEBUG
++        if activeHook { return true }
++        #endif
++        return activeHost?.isSpacePushToTalkHeld == true
++    }
++
++    struct FocusFlags: Equatable {
++        var textInput: Bool
++        var control: Bool
++        var webView: Bool
++
++        var isBlocking: Bool { textInput || control || webView }
++    }
++
++    /// Inspects both UIKit first responder and iPadOS UIFocusSystem focusedItem (for Tab / Full Keyboard Access
++    /// buttons, which do not become first responder).
++    static func focusFlags(firstResponder: UIView?, focusedItem: (any UIFocusItem)?) -> FocusFlags {
++        let candidates: [UIView] = [firstResponder, focusedItem as? UIView].compactMap { $0 }
++        guard !candidates.isEmpty else { return FocusFlags(textInput: false, control: false, webView: false) }
++        let webViewClass: AnyClass? = NSClassFromString("WKWebView")
++        var textInput = false
++        var control = false
++        var webView = false
++        for candidate in candidates {
++            if candidate.hqTypingInput != nil { textInput = true }
++            if candidate is UIControl { control = true }
++            var current: UIView? = candidate
++            while let view = current {
++                if let webViewClass, view.isKind(of: webViewClass) {
++                    webView = true
++                    break
++                }
++                current = view.superview
++            }
++        }
++        return FocusFlags(textInput: textInput, control: control, webView: webView)
++    }
++
++    static func canStart(chat: ChatViewController) -> Bool {
++        let window = chat.view.window
++        let focus = focusFlags(
++            firstResponder: window?.hqFirstResponder,
++            focusedItem: window?.windowScene?.focusSystem?.focusedItem
++        )
++        let sheetPresented = chat.presentedViewController != nil
++            || window?.rootViewController?.presentedViewController != nil
++        return SpacePushToTalkRule.shouldStart(
++            hasChat: true,
++            keyWindow: window?.isKeyWindow == true,
++            voiceAvailable: chat.voice.spacePushToTalkVoiceAvailable,
++            composerReady: chat.voice.spacePushToTalkComposerReady,
++            textInputFocused: focus.textInput,
++            controlFocused: focus.control,
++            webViewFocused: focus.webView,
++            findActive: chat.findController?.isActive ?? false,
++            sheetPresented: sheetPresented,
++            promptCoversComposer: chat.promptsUI?.coversComposer == true,
++            talkLive: chat.voice.talk.isLiveHere,
++            alreadyActive: chat.voice.spacePushToTalkAlreadyActive || isActive
++        )
++    }
++
++    static func pressesBegan(_ presses: Set<UIPress>) -> Set<UIPress> {
++        var pass = Set<UIPress>()
++        for press in presses {
++            guard let key = press.key else { pass.insert(press); continue }
++            if key.keyCode == .keyboardEscape, isActive {
++                cancelActive()
++                continue
++            }
++            let blockingMods = !key.modifierFlags.intersection([.command, .control, .alternate, .shift]).isEmpty
++            guard SpacePushToTalkRule.isPlainSpacebar(
++                isSpacebar: key.keyCode == .keyboardSpacebar,
++                hasBlockingModifier: blockingMods
++            ) else {
++                pass.insert(press)
++                continue
++            }
++            if isActive {
++                continue   // swallow hardware key-repeat while Spacebar is held
++            }
++            #if DEBUG
++            if let beginOverride {
++                if beginOverride() {
++                    activeHook = true
++                } else {
++                    pass.insert(press)
++                }
++                continue
++            }
++            #endif
++            guard let chat = ChatMenuBar.chat,
++                  canStart(chat: chat),
++                  chat.voice.spacePushToTalkBegan() else {
++                pass.insert(press)
++                continue
++            }
++            activeHost = chat.voice
++        }
++        return pass
++    }
++
++    static func pressesEnded(_ presses: Set<UIPress>) -> Set<UIPress> {
++        guard isActive else { return presses }
++        var pass = Set<UIPress>()
++        for press in presses {
++            guard press.key?.keyCode == .keyboardSpacebar else { pass.insert(press); continue }
++            #if DEBUG
++            if activeHook {
++                activeHook = false
++                endOverride?()
++                continue
++            }
++            #endif
++            if let host = activeHost {
++                activeHost = nil
++                host.spacePushToTalkEnded()
++            }
++        }
++        return pass
++    }
++
++    static func pressesCancelled(_ presses: Set<UIPress>) -> Set<UIPress> {
++        guard isActive else { return presses }
++        var pass = Set<UIPress>()
++        for press in presses {
++            guard press.key?.keyCode == .keyboardSpacebar else { pass.insert(press); continue }
++            cancelActive()
++        }
++        return pass
++    }
++
++    static func cancelIfActive(host: ChatVoiceHost) {
++        guard activeHost === host || host.isSpacePushToTalkHeld else { return }
++        if activeHost === host { activeHost = nil }
++        host.spacePushToTalkCancelled()
++    }
++
++    static func cancelActive() {
++        #if DEBUG
++        if activeHook {
++            activeHook = false
++            cancelOverride?()
++            return
++        }
++        #endif
++        let host = activeHost
++        activeHost = nil
++        host?.spacePushToTalkCancelled()
++    }
++
++    static func clearActive() {
++        #if DEBUG
++        activeHook = false
++        #endif
++        let host = activeHost
++        activeHost = nil
++        host?.clearSpacePushToTalkHold()
++    }
++
++    #if DEBUG
++    static func resetForTesting() {
++        activeHook = false
++        activeHost = nil
++        beginOverride = nil
++        endOverride = nil
++        cancelOverride = nil
++    }
++    #endif
++}
++
++extension AppDelegate {
++    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesBegan(presses)
++        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
++    }
++
++    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesEnded(presses)
++        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
++    }
++
++    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
++        let remaining = SpacePushToTalk.pressesCancelled(presses)
++        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
++    }
++}
++#endif
++
+ #if DEBUG
+ /// The app's window in DEBUG builds. It notes, in the app's log, each key press that arrives with Command held (the
+ /// key's keyboard usage number, never text, and never a press without Command) and each time the window gains or
+diff --git a/Tests/Talk/DictationShortcutTests.swift b/Tests/Talk/DictationShortcutTests.swift
+index 8686c176..07f35f27 100644
+--- a/Tests/Talk/DictationShortcutTests.swift
++++ b/Tests/Talk/DictationShortcutTests.swift
+@@ -143,3 +143,159 @@ import UIKit
+         #expect(ChatMenuBar.focusedAnswer(in: nil) == nil)
+     }
+ }
++
++#if !targetEnvironment(macCatalyst)
++private nonisolated final class StubSpaceKey: UIKey, @unchecked Sendable {
++    private let code: UIKeyboardHIDUsage
++    private let mods: UIKeyModifierFlags
++    init(code: UIKeyboardHIDUsage, modifiers: UIKeyModifierFlags = []) {
++        self.code = code
++        self.mods = modifiers
++        super.init()
++    }
++    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
++    override var keyCode: UIKeyboardHIDUsage { code }
++    override var modifierFlags: UIKeyModifierFlags { mods }
++}
++
++private nonisolated final class StubSpacePress: UIPress, @unchecked Sendable {
++    private let stubKey: UIKey?
++    init(key: UIKey?) {
++        self.stubKey = key
++        super.init()
++    }
++    override var key: UIKey? { stubKey }
++}
++#endif
++
++@Suite("Spacebar push-to-talk", .serialized)
++@MainActor struct SpacePushToTalkTests {
++    @Test func plainSpacebarRuleAllowsBareSpaceAndRejectsModifiers() {
++        #expect(SpacePushToTalkRule.isPlainSpacebar(isSpacebar: true, hasBlockingModifier: false))
++        #expect(!SpacePushToTalkRule.isPlainSpacebar(isSpacebar: true, hasBlockingModifier: true))
++        #expect(!SpacePushToTalkRule.isPlainSpacebar(isSpacebar: false, hasBlockingModifier: false))
++    }
++
++    @Test func shouldStartGuardsEveryBlockingCondition() {
++        func check(
++            hasChat: Bool = true,
++            keyWindow: Bool = true,
++            voiceAvailable: Bool = true,
++            composerReady: Bool = true,
++            textInputFocused: Bool = false,
++            controlFocused: Bool = false,
++            webViewFocused: Bool = false,
++            findActive: Bool = false,
++            sheetPresented: Bool = false,
++            promptCoversComposer: Bool = false,
++            talkLive: Bool = false,
++            alreadyActive: Bool = false
++        ) -> Bool {
++            SpacePushToTalkRule.shouldStart(
++                hasChat: hasChat,
++                keyWindow: keyWindow,
++                voiceAvailable: voiceAvailable,
++                composerReady: composerReady,
++                textInputFocused: textInputFocused,
++                controlFocused: controlFocused,
++                webViewFocused: webViewFocused,
++                findActive: findActive,
++                sheetPresented: sheetPresented,
++                promptCoversComposer: promptCoversComposer,
++                talkLive: talkLive,
++                alreadyActive: alreadyActive
++            )
++        }
++
++        #expect(check())
++        #expect(!check(hasChat: false))
++        #expect(!check(keyWindow: false))
++        #expect(!check(voiceAvailable: false))
++        #expect(!check(composerReady: false))
++        #expect(!check(textInputFocused: true))
++        #expect(!check(controlFocused: true))
++        #expect(!check(webViewFocused: true))
++        #expect(!check(findActive: true))
++        #expect(!check(sheetPresented: true))
++        #expect(!check(promptCoversComposer: true))
++        #expect(!check(talkLive: true))
++        #expect(!check(alreadyActive: true))
++    }
++
++    #if !targetEnvironment(macCatalyst)
++    @Test func focusGuardBlocksTypingControlsAndUIFocusSystemButtons() {
++        #expect(!SpacePushToTalk.focusFlags(firstResponder: nil, focusedItem: nil).isBlocking)
++        #expect(!SpacePushToTalk.focusFlags(firstResponder: UIView(), focusedItem: nil).isBlocking)
++        #expect(SpacePushToTalk.focusFlags(firstResponder: UITextView(), focusedItem: nil).textInput)
++        #expect(SpacePushToTalk.focusFlags(firstResponder: UITextField(), focusedItem: nil).textInput)
++        #expect(SpacePushToTalk.focusFlags(firstResponder: UISearchBar(), focusedItem: nil).textInput)
++        #expect(SpacePushToTalk.focusFlags(firstResponder: UIButton(), focusedItem: nil).control)
++        // iPad Tab / Full Keyboard Access places focused buttons in UIFocusSystem.focusedItem, not firstResponder.
++        #expect(SpacePushToTalk.focusFlags(firstResponder: nil, focusedItem: UIButton()).control)
++        #expect(SpacePushToTalk.focusFlags(firstResponder: UIView(), focusedItem: UITextField()).textInput)
++    }
++
++    @Test func spacebarHoldSwallowsRepeatAndEndsOnceOnRelease() {
++        SpacePushToTalk.resetForTesting()
++        defer { SpacePushToTalk.resetForTesting() }
++        var events: [String] = []
++        SpacePushToTalk.beginOverride = { events.append("begin"); return true }
++        SpacePushToTalk.endOverride = { events.append("end") }
++        SpacePushToTalk.cancelOverride = { events.append("cancel") }
++
++        let space = StubSpacePress(key: StubSpaceKey(code: .keyboardSpacebar))
++        #expect(SpacePushToTalk.pressesBegan([space]).isEmpty)
++        #expect(SpacePushToTalk.pressesBegan([space]).isEmpty)   // key-repeat swallowed
++        #expect(events == ["begin"])
++
++        #expect(SpacePushToTalk.pressesEnded([space]).isEmpty)
++        #expect(events == ["begin", "end"])
++        // Subsequent release with no active hold passes through.
++        #expect(SpacePushToTalk.pressesEnded([space]) == [space])
++    }
++
++    @Test func modifiedSpacebarAndOtherKeysPassThroughUntouched() {
++        SpacePushToTalk.resetForTesting()
++        defer { SpacePushToTalk.resetForTesting() }
++        var began = 0
++        SpacePushToTalk.beginOverride = { began += 1; return true }
++
++        let cmdSpace = StubSpacePress(key: StubSpaceKey(code: .keyboardSpacebar, modifiers: .command))
++        let optSpace = StubSpacePress(key: StubSpaceKey(code: .keyboardSpacebar, modifiers: .alternate))
++        let letterA = StubSpacePress(key: StubSpaceKey(code: .keyboardA))
++        #expect(SpacePushToTalk.pressesBegan([cmdSpace]) == [cmdSpace])
++        #expect(SpacePushToTalk.pressesBegan([optSpace]) == [optSpace])
++        #expect(SpacePushToTalk.pressesBegan([letterA]) == [letterA])
++        #expect(began == 0)
++
++        // Caps Lock alone does not block Spacebar Push-to-Talk.
++        let capsSpace = StubSpacePress(key: StubSpaceKey(code: .keyboardSpacebar, modifiers: .alphaShift))
++        #expect(SpacePushToTalk.pressesBegan([capsSpace]).isEmpty)
++        #expect(began == 1)
++    }
++
++    @Test func escapeAndCancelledPressCancelActiveHoldCleanly() {
++        SpacePushToTalk.resetForTesting()
++        defer { SpacePushToTalk.resetForTesting() }
++        var events: [String] = []
++        SpacePushToTalk.beginOverride = { events.append("begin"); return true }
++        SpacePushToTalk.endOverride = { events.append("end") }
++        SpacePushToTalk.cancelOverride = { events.append("cancel") }
++
++        let space = StubSpacePress(key: StubSpaceKey(code: .keyboardSpacebar))
++        let esc = StubSpacePress(key: StubSpaceKey(code: .keyboardEscape))
++
++        #expect(SpacePushToTalk.pressesBegan([space]).isEmpty)
++        #expect(SpacePushToTalk.pressesBegan([esc]).isEmpty)
++        #expect(events == ["begin", "cancel"])
++        // Releasing Spacebar after Escape must not fire end.
++        #expect(SpacePushToTalk.pressesEnded([space]) == [space])
++        #expect(events == ["begin", "cancel"])
++
++        // System pressesCancelled cancels cleanly.
++        #expect(SpacePushToTalk.pressesBegan([space]).isEmpty)
++        #expect(SpacePushToTalk.pressesCancelled([space]).isEmpty)
++        #expect(events == ["begin", "cancel", "begin", "cancel"])
++    }
++    #endif
++}

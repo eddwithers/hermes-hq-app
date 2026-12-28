@@ -485,6 +485,8 @@ def assemble(src, mobile, *, profile=False):
         # Keep a single active turn on the push-backed Live Activity card in grouped mode until a second activity joins.
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-live-single-turn-push.patch', cwd=BASE)
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-shopping-vault-loop.patch', cwd=BASE)
+        # Draw up to three concentric usage rings (Monthly/Weekly/Today) in the iPhone/iPad usage toolbar badge.
+        run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-usage-three-rings.patch', cwd=BASE)
     shutil.copy2(BASE / 'native/Localization.swift', src / 'App/Kit/HQCopy.swift')
     if not mobile:
         # The pinned iOS app declares an arm64-only capability. Catalyst also

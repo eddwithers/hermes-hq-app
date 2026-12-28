@@ -1,0 +1,125 @@
+diff --git a/HermesKit/Chat/SidebarUsage.swift b/HermesKit/Chat/SidebarUsage.swift
+index e009848c..27232134 100644
+--- a/HermesKit/Chat/SidebarUsage.swift
++++ b/HermesKit/Chat/SidebarUsage.swift
+@@ -171,11 +171,12 @@ nonisolated enum SidebarUsage {
+                                gauges: tightest(gauges), note: note, all: gauges)
+     }
+ 
+-    /// The `gaugesPerRow` allowances with the least left, kept in the plan's order (the session before the week).
+-    static func tightest(_ gauges: [UsageGauge]) -> [UsageGauge] {
+-        guard gauges.count > gaugesPerRow else { return gauges }
++    /// The `limit` allowances with the least left, kept in the plan's order (the session before the week).
++    static func tightest(_ gauges: [UsageGauge], limit: Int = gaugesPerRow) -> [UsageGauge] {
++        guard limit > 0 else { return [] }
++        guard gauges.count > limit else { return gauges }
+         let kept = Set(gauges.enumerated().sorted { ($0.element.left, $0.offset) < ($1.element.left, $1.offset) }
+-            .prefix(gaugesPerRow).map(\.offset))
++            .prefix(limit).map(\.offset))
+         return gauges.enumerated().filter { kept.contains($0.offset) }.map(\.element)
+     }
+ 
+@@ -362,6 +363,34 @@ nonisolated enum SidebarUsage {
+     }
+ }
+ 
++/// Ring selection and concentric geometry for the iPhone/iPad usage toolbar badge (38×38 pt mark).
++/// Shows up to three rings (outer = longest window, inner = shortest window) so 3-window plans like Nous
++/// (Today / Weekly / Monthly) keep Daily visible alongside Weekly and Monthly.
++nonisolated enum UsageRingLayout {
++    static let maxRings = 3
++
++    nonisolated struct Metrics: Equatable, Sendable {
++        let radii: [Double]
++        let lineWidth: Double
++        let logoSize: Double
++    }
++
++    static func gauges(for planGauges: [UsageGauge]) -> [UsageGauge] {
++        SidebarUsage.tightest(planGauges, limit: maxRings)
++    }
++
++    static func metrics(ringCount: Int) -> Metrics {
++        switch min(max(ringCount, 1), maxRings) {
++        case 1:
++            Metrics(radii: [15.75], lineWidth: 2.1, logoSize: 16.0)
++        case 2:
++            Metrics(radii: [15.75, 11.5], lineWidth: 2.1, logoSize: 13.0)
++        default:
++            Metrics(radii: [16.0, 12.6, 9.2], lineWidth: 1.85, logoSize: 10.5)
++        }
++    }
++}
++
+ /// Platform-agnostic state machine backing `SidebarUsageStore` on Mac Catalyst so profile switching, caching,
+ /// `ModelCatalogCache` piggybacking, and gateway warm-up retries are directly testable in `HermesHQNativeTests`.
+ @MainActor
+diff --git a/App/Pages/MoreUsage.swift b/App/Pages/MoreUsage.swift
+index ba9ab94d..7c313801 100644
+--- a/App/Pages/MoreUsage.swift
++++ b/App/Pages/MoreUsage.swift
+@@ -1388,12 +1388,13 @@ private final class UsageButton: UIButton {
+ 
+     static func drawMeter(_ entries: [UsageBlock], at center: CGPoint, traits: UITraitCollection) {
+         let single = entries.count == 1
+-        let gauges = single ? SidebarUsage.tightest(entries[0].planGauges) : []
+-        for index in 0..<max(1, gauges.count) {
+-            let radius = 15.75 - CGFloat(index) * 4.25
++        let gauges = single ? UsageRingLayout.gauges(for: entries[0].planGauges) : []
++        let layout = UsageRingLayout.metrics(ringCount: max(1, gauges.count))
++        for (index, radiusValue) in layout.radii.enumerated() {
++            let radius = CGFloat(radiusValue)
+             let track = UIBezierPath(arcCenter: center, radius: radius, startAngle: -.pi / 2,
+                                      endAngle: 1.5 * .pi, clockwise: true)
+-            track.lineWidth = 2.1
++            track.lineWidth = CGFloat(layout.lineWidth)
+             if single && gauges.isEmpty { track.setLineDash([5, 5], count: 2, phase: 0) }
+             HQPalette.label.resolvedColor(with: traits).withAlphaComponent(0.18).setStroke()
+             track.stroke()
+@@ -1410,7 +1411,7 @@ private final class UsageButton: UIButton {
+             arc.stroke()
+         }
+         if single {
+-            let size: CGFloat = gauges.count > 1 ? 13 : 16
++            let size = CGFloat(layout.logoSize)
+             let logo = ProviderLogo.image(provider: entries[0].provider, size: size, traits: traits)
+             logo.draw(in: CGRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size))
+         } else {
+diff --git a/Tests/Chat/SidebarUsageTests.swift b/Tests/Chat/SidebarUsageTests.swift
+index 12fe4197..8bc5732f 100644
+--- a/Tests/Chat/SidebarUsageTests.swift
++++ b/Tests/Chat/SidebarUsageTests.swift
+@@ -120,6 +120,33 @@ import Testing
+         #expect(SidebarUsage.tightest(tied).map(\.title) == ["A", "B"])
+     }
+ 
++    @Test func threeRingUsageLayoutKeepsDailyWeeklyMonthlyAndClearsLogo() {
++        let nous = [gauge("Today", 0.90), gauge("This Week", 0.55), gauge("This Month", 0.42)]
++        // Default Mac sidebar cap stays 2 (tightest two).
++        #expect(SidebarUsage.tightest(nous).map(\.title) == ["This Week", "This Month"])
++        // Toolbar ring badge shows all 3 plan windows in order (drawn outer=Monthly, middle=Weekly, inner=Today).
++        #expect(UsageRingLayout.gauges(for: nous).map(\.title) == ["Today", "This Week", "This Month"])
++        #expect(SidebarUsage.tightest(nous, limit: 0).isEmpty)
++
++        // With 4+ plan windows, picks the 3 tightest in plan order.
++        let four = [gauge("Session", 0.95), gauge("Today", 0.70), gauge("Weekly", 0.40), gauge("Monthly", 0.20)]
++        #expect(UsageRingLayout.gauges(for: four).map(\.title) == ["Today", "Weekly", "Monthly"])
++
++        // Geometry invariants for 1, 2, and 3 rings (and >3 clamped to 3): inside 38pt mark, non-overlapping, clears logo.
++        for count in [1, 2, 3, 5] {
++            let m = UsageRingLayout.metrics(ringCount: count)
++            #expect(m.radii.count == min(count, UsageRingLayout.maxRings))
++            #expect((m.radii.first ?? 0) + m.lineWidth / 2 < 17.5)
++            for i in 0..<(m.radii.count - 1) {
++                let gap = (m.radii[i] - m.lineWidth / 2) - (m.radii[i + 1] + m.lineWidth / 2)
++                #expect(gap >= 1.5)
++            }
++            let innerEdge = (m.radii.last ?? 0) - m.lineWidth / 2
++            let logoHalfDiagonal = (m.logoSize / 2) * 2.0.squareRoot()
++            #expect(innerEdge > logoHalfDiagonal)
++        }
++    }
++
+     @Test func theRowKeepsEveryAllowanceForThePointersNote() {
+         let all = [gauge("Current session", 0.9), gauge("Current week", 0.2, reset: "resets in 3d"), gauge("Opus week", 0.5)]
+         let row = SidebarUsage.rows([block("claude", provider: "anthropic", title: "Anthropic Account", gauges: all)]).rows[0]

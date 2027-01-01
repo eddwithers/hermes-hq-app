@@ -498,8 +498,6 @@ def assemble(src, mobile, *, profile=False):
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-usage-three-rings.patch', cwd=BASE)
         # Back in the app with a chat on screen, its newest rows show as soon as they are read, before the gateway answers.
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-return-read.patch', cwd=BASE)
-        # Polish iPhone and iPad inline page cards: clean derived title, quiet borderless card, Run in chat + Add to Tiles.
-        run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-page-card-polish.patch', cwd=BASE)
     shutil.copy2(BASE / 'native/Localization.swift', src / 'App/Kit/HQCopy.swift')
     if not mobile:
         # The pinned iOS app declares an arm64-only capability. Catalyst also

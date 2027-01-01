@@ -1,0 +1,316 @@
+diff --git a/App/Chat/Cells/ChatTextViews.swift b/App/Chat/Cells/ChatTextViews.swift
+index de56ccf..2f57193 100644
+--- a/App/Chat/Cells/ChatTextViews.swift
++++ b/App/Chat/Cells/ChatTextViews.swift
+@@ -264,11 +264,16 @@ final class BlockView: UIView, UIScrollViewDelegate {
+         copyButton.toolTip = "Copy Code"
+         #endif
+         bottomMask.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+-        registerForTraitChanges([UITraitUserInterfaceStyle.self, ThemeGenerationTrait.self]) { (view: BlockView, _) in
++        registerForTraitChanges([UITraitUserInterfaceStyle.self, ThemeGenerationTrait.self, UITraitAccessibilityContrast.self]) { (view: BlockView, _) in
+             if !view.tableEdge.isHidden {
+                 view.tableEdge.layer.borderColor = ChatPalette.strokeTertiary.resolvedColor(with: view.traitCollection).cgColor
+             }
+-            if view.desktopOutlined || view.bubbleOutlined {
++            if case .pageCard? = view.block {
++                let high = view.traitCollection.accessibilityContrast == .high || HQAccessibility.overrides.contrast
++                view.desktopOutlined = Theme.isDesktop || high
++                view.layer.borderWidth = 0
++                view.outlineForDesktop()
++            } else if view.desktopOutlined || view.bubbleOutlined {
+                 view.outlineForDesktop()
+             } else if view.layer.borderWidth > 0 {
+                 view.layer.borderColor = ChatPalette.separator.resolvedColor(with: view.traitCollection).cgColor
+@@ -551,7 +556,16 @@ final class BlockView: UIView, UIScrollViewDelegate {
+             layer.borderWidth = 0
+             desktopOutlined = Theme.isDesktop
+             bubbleOutlined = !Theme.isDesktop && !mine
+-        case .pageCard, .videoCard:
++        case .pageCard:
++            isCard = true
++            backgroundColor = ChatPalette.fill4
++            layer.cornerRadius = HQShape.radius(12, .surface)
++            layer.borderWidth = 0
++            // Mobile page cards rest cleanly as a tinted surface inside the reply bubble without a heavy border/shadow;
++            // Increase Contrast keeps a single crisp 1 px hairline for legibility.
++            desktopOutlined = Theme.isDesktop || strongContrast
++            bubbleOutlined = false
++        case .videoCard:
+             isCard = true
+             backgroundColor = ChatPalette.fill4
+             layer.cornerRadius = HQShape.radius(12, .surface)
+diff --git a/App/Chat/Cells/InlinePagePlayer.swift b/App/Chat/Cells/InlinePagePlayer.swift
+index 81fc33a..34bb72d 100644
+--- a/App/Chat/Cells/InlinePagePlayer.swift
++++ b/App/Chat/Cells/InlinePagePlayer.swift
+@@ -30,6 +30,13 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         return "HTML reply"
+     }
+ 
++    func displayName(preferredTitle: String? = nil) -> String {
++        if case .file(_, let name, _) = self {
++            return PageCardTitle.displayName(file: name, title: preferredTitle)
++        }
++        return "HTML reply"
++    }
++
+     @MainActor func read() async throws -> String {
+         switch self {
+         case .code(let html): return html
+@@ -54,6 +61,7 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+ @MainActor final class InlinePagePlayer: UIView {
+     private let action = UIButton(type: .system)
+     private let expand = UIButton(type: .system)
++    private let topRule = UIView()
+     private let status = UILabel()
+     private var source: InlinePageSource?
+     private var row: String?
+@@ -63,6 +71,10 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+     private weak var full: UIViewController?
+     private var visibilityObserver: NSObjectProtocol?
+     private var mediaSuspended = false
++    private var lastHasSpace = false
++    /// The buttons' words and symbols don't fit side by side (large text, a narrow card): the words stay alone.
++    private var tight = false
++    private var faces: [UIButton: (title: String, symbol: String)] = [:]
+     var toggleSpace: (() -> Void)?
+ 
+     override init(frame: CGRect) {
+@@ -73,12 +85,14 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         expand.accessibilityIdentifier = "chat.page-expand"
+         expand.isAccessibilityElement = true
+         expand.addTarget(self, action: #selector(expandPage), for: .touchUpInside)
++        topRule.backgroundColor = ChatPalette.separator.withAlphaComponent(0.35)
++        topRule.isUserInteractionEnabled = false
+         status.textColor = ChatPalette.label2
+         status.font = HQFont.preferred(.footnote)
+         status.adjustsFontForContentSizeCategory = true
+         status.numberOfLines = 0
+         status.textAlignment = .center
+-        for child in [status, action, expand] { addSubview(child) }
++        for child in [topRule, status, action, expand] { addSubview(child) }
+         clipsToBounds = true
+         update()
+     }
+@@ -109,21 +123,40 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         }
+     }
+ 
+-    private static func button(_ title: String, symbol: String) -> UIButton.Configuration {
++    private static let spacing: CGFloat = 6, margin: CGFloat = 4
++    private nonisolated static var titleFont: UIFont { HQFont.scaled(15, weight: .medium, like: .subheadline, cap: 20) }
++
++    private static func button(_ title: String, symbol: String?) -> UIButton.Configuration {
+         var config = UIButton.Configuration.plain()
+         config.title = title
+-        config.image = UIImage(systemName: symbol)
+-        config.imagePadding = 6
+-        config.contentInsets = .init(top: 0, leading: 4, bottom: 0, trailing: 4)
++        config.titleLineBreakMode = .byTruncatingTail
++        config.image = symbol.flatMap { UIImage(systemName: $0) }
++        config.imagePadding = spacing
++        config.contentInsets = .init(top: 0, leading: margin, bottom: 0, trailing: margin)
+         config.preferredSymbolConfigurationForImage = .init(textStyle: .subheadline)
+         config.titleTextAttributesTransformer = .init { input in
+             var attributes = input
+-            attributes.font = HQFont.scaled(15, weight: .medium, like: .subheadline, cap: 20)
++            attributes.font = Self.titleFont
+             return attributes
+         }
+         return config
+     }
+ 
++    private func label(_ button: UIButton, _ words: String, symbol: String) {
++        let title = hqText(words)
++        faces[button] = (title, symbol)
++        button.configuration = Self.button(title, symbol: tight ? nil : symbol)
++        button.accessibilityLabel = title
++    }
++
++    private func room(for button: UIButton, symbol: Bool) -> CGFloat {
++        guard let face = faces[button] else { return 0 }
++        let words = ceil((face.title as NSString).size(withAttributes: [.font: Self.titleFont]).width) + 2 * Self.margin
++        let style = UIImage.SymbolConfiguration(textStyle: .subheadline)
++        guard symbol, let image = UIImage(systemName: face.symbol, withConfiguration: style) else { return words }
++        return words + Self.spacing + ceil(image.size.width)
++    }
++
+     func configure(_ source: InlinePageSource, row: String?, scope: String) {
+         if self.source != source || self.row != row || self.scope != scope { reset() }
+         self.source = source
+@@ -157,22 +190,41 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+ 
+     private var hasSpace: Bool { bounds.height > InlinePageSource.bar }
+ 
++    private var fileTarget: (path: String, name: String, context: MediaContext)? {
++        guard case .file(let path, let name, let context) = source, !path.isEmpty else { return nil }
++        return (path, name, context)
++    }
++
++    private var nearestViewController: UIViewController? {
++        var responder: UIResponder? = self
++        while let current = responder, !(current is UIViewController) { responder = current.next }
++        return responder as? UIViewController
++    }
++
+     private func update() {
++        lastHasSpace = hasSpace
+         let started = read != nil || web != nil
+         let idle = !started && status.text == nil
+-        action.configuration = started ? Self.button("Stop", symbol: "stop.fill")
+-            : Self.button(idle ? "Run in chat" : "Try again", symbol: "play.fill")
+-        action.accessibilityLabel = action.configuration?.title
++        label(action, started ? "Stop" : idle ? "Run in chat" : "Try again", symbol: started ? "stop.fill" : "play.fill")
+         action.accessibilityHint = started ? "Closes the interactive page" : "Runs this page offline"
+         expand.isHidden = read != nil || (web == nil && !hasSpace)
+-        expand.configuration = web != nil ? Self.button("Expand", symbol: "arrow.up.left.and.arrow.down.right")
+-            : Self.button("Close", symbol: "xmark")
+-        expand.accessibilityLabel = expand.configuration?.title
++        label(expand, web != nil ? "Expand" : "Close", symbol: web != nil ? "arrow.up.left.and.arrow.down.right" : "xmark")
++        topRule.isHidden = web != nil || fileTarget == nil
+         setNeedsLayout()
+     }
+ 
+     override func layoutSubviews() {
+         super.layoutSubviews()
++        if hasSpace != lastHasSpace {
++            update()
++        }
++        let second = expand.isHidden ? nil : expand
++        let share = second == nil ? bounds.width : bounds.width / 2
++        let crowded = [action, second].compactMap { $0 }.contains { room(for: $0, symbol: true) > share }
++        if crowded != tight {
++            tight = crowded
++            update()
++        }
+         let height = max(0, bounds.height - InlinePageSource.bar)
+         let content = CGRect(x: 0, y: 0, width: bounds.width, height: height)
+         if let web, web.superview === self { web.frame = content }
+@@ -180,7 +232,15 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         // A recycled row can still have the expanded layout. Never use that
+         // as approval to reopen a file. Keep Run and Close in the centre.
+         let barY = web == nil && status.text == nil ? height / 2 : height
+-        let width = expand.isHidden ? bounds.width : bounds.width / 2
++        let inset = PageCardView.padH
++        topRule.frame = CGRect(x: inset, y: 0, width: max(0, bounds.width - inset * 2),
++                               height: HQShape.pixel(traitCollection.displayScale))
++        var width = share
++        if tight, let second {
++            // Words alone: each button gets room in proportion to its own.
++            let first = room(for: action, symbol: false)
++            width = bounds.width * first / (first + room(for: second, symbol: false))
++        }
+         action.frame = CGRect(x: 0, y: barY, width: width, height: InlinePageSource.bar)
+         expand.frame = CGRect(x: width, y: barY, width: bounds.width - width, height: InlinePageSource.bar)
+     }
+@@ -230,11 +290,11 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+ 
+     @objc private func expandPage() {
+         guard let web else { stop(); return }
+-        var responder: UIResponder? = self
+-        while let current = responder, !(current is UIViewController) { responder = current.next }
+-        guard let presenter = responder as? UIViewController, presenter.presentedViewController == nil else { return }
++        guard let presenter = nearestViewController, presenter.presentedViewController == nil else { return }
+         let screen = InlinePageScreen()
+-        screen.title = source?.name
++        let cachedTitle = fileTarget.flatMap { PageSnapshots.shared.head(path: $0.path, context: $0.context)?.title }
++        let liveTitle = (web.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
++        screen.title = source?.displayName(preferredTitle: liveTitle ?? cachedTitle)
+         screen.view.backgroundColor = ChatPalette.page
+         screen.onCollapse = { [weak self] in self?.collapse() }
+         let sheet = UINavigationController(rootViewController: screen)
+diff --git a/App/Chat/Cells/PageCardView.swift b/App/Chat/Cells/PageCardView.swift
+index a799f08..1c51857 100644
+--- a/App/Chat/Cells/PageCardView.swift
++++ b/App/Chat/Cells/PageCardView.swift
+@@ -49,6 +49,7 @@ final class PageCardView: UIControl {
+     /// glyph that read as "this is a chart" on every page, drawn or not (owner 2026-11-17, Grok Bot's card).
+     private let skeleton = PageSkeletonView()
+     private let rule = UIView()
++    private let glyphWell = UIView()
+     private let glyph = UIImageView(image: UIImage(systemName: "doc.richtext"))
+     /// [page-refine] At the caption's end: the card opens bigger. It stands in for the "Tap to open" the hint used to say.
+     private let openGlyph = UIImageView(image: UIImage(systemName: "arrow.up.left.and.arrow.down.right"))
+@@ -72,8 +73,12 @@ final class PageCardView: UIControl {
+         openGlyph.tintColor = ChatPalette.label3
+         openGlyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: MacIdiom.half(11), weight: .semibold)
+         rule.backgroundColor = ChatPalette.separator
++        glyphWell.layer.cornerCurve = .continuous
++        glyphWell.layer.cornerRadius = dp(8)
++        glyphWell.backgroundColor = HQPalette.tint.withAlphaComponent(0.14)
++        glyphWell.isHidden = Self.pictureHeight > 0
+         glyph.contentMode = .scaleAspectFit
+-        glyph.tintColor = ChatPalette.label2
++        glyph.tintColor = Self.pictureHeight == 0 ? HQPalette.tint : ChatPalette.label2
+         failedGlyph.contentMode = .center
+         failedGlyph.tintColor = ChatPalette.label3
+         failedGlyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: MacIdiom.half(30), weight: .regular)
+@@ -87,7 +92,7 @@ final class PageCardView: UIControl {
+         pinBadge.backgroundColor = ChatPalette.orange
+         pinBadge.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: MacIdiom.half(11), weight: .semibold)
+         pinBadge.isHidden = true
+-        for view in [pictureFrame, skeleton, failedGlyph, rule, glyph, nameLabel, hintLabel, openGlyph, pinBadge] as [UIView] {
++        for view in [pictureFrame, skeleton, failedGlyph, rule, glyphWell, glyph, nameLabel, hintLabel, openGlyph, pinBadge] as [UIView] {
+             view.isUserInteractionEnabled = false
+             addSubview(view)
+         }
+@@ -160,23 +165,24 @@ final class PageCardView: UIControl {
+     }
+ 
+     /// [page-refine] The page's own title over its file ("Replies per 100 follow-ups" over "followups.html") once the
+-    /// page has been read; the file's name until then, and for a page with no title.
++    /// page has been read; on caption-only mobile cards, a clean title derived from the filename without reading the file.
+     private func showName(_ ref: MediaRef, context: MediaContext?) {
+         let file = ref.attachment.name
+         let title = context.flatMap { context in ref.attachment.gatewayPath.flatMap { PageSnapshots.shared.head(path: $0, context: context)?.title } }
+         let named = title.map { !$0.isEmpty && $0.caseInsensitiveCompare(file) != .orderedSame } ?? false
+-        nameLabel.text = named ? title : file
++        let display = PageCardTitle.displayName(file: file, title: title)
++        nameLabel.text = display
+         // What the second line says: folded, where the page went; while the reply arrives, that it is on its way.
+-        let kind = folded ? "Updated below" : building && picture.image == nil ? "Building page…" : "Interactive page"
++        let kind = folded ? "Updated below" : building && picture.image == nil ? "Building page…" : (Self.pictureHeight == 0 ? "Tap to open" : "Interactive page")
+         if opening {
+             hintLabel.text = "Opening…"
+         } else if pictureFailed && !folded && !building {
+             // [page-fail] With no chat to open it from (a group room), nothing to tap for.
+             hintLabel.text = context == nil ? "Preview unavailable" : "Preview unavailable · \(DeviceWord.tap) to open"
+         } else {
+-            hintLabel.text = named && !folded ? "\(kind) · \(file)" : kind
++            hintLabel.text = named && !folded && Self.pictureHeight > 0 ? "\(kind) · \(file)" : hqText(kind)
+         }
+-        accessibilityLabel = "Page, \(named ? "\(title ?? file), \(file)" : file)\(folded ? ", updated below" : "")"
++        accessibilityLabel = "Page, \(display)\(folded ? ", updated below" : "")"
+     }
+ 
+     func reset() {
+@@ -274,13 +280,25 @@ final class PageCardView: UIControl {
+         pinBadge.frame = CGRect(x: w - 30, y: dp(8), width: dp(22), height: dp(22))
+         pinBadge.layer.cornerRadius = dp(12)
+         rule.frame = CGRect(x: 0, y: h, width: w, height: HQShape.pixel(traitCollection.displayScale))
+-        let g: CGFloat = dp(18)
+         let lineH = nameLabel.font?.lineHeight ?? 20
+-        glyph.frame = CGRect(x: Self.padH, y: h + Self.padV + (lineH - g) / 2, width: g, height: g)
+-        let textX = glyph.frame.maxX + 8
+         let hintH = ceil(hintLabel.font?.lineHeight ?? 16)
++        let textX: CGFloat
++        if Self.pictureHeight == 0 {
++            let well: CGFloat = dp(32)
++            let captionH = max(bounds.height - h, Self.padV * 2 + ceil(lineH) + dp(2) + hintH)
++            glyphWell.isHidden = false
++            glyphWell.frame = CGRect(x: Self.padH, y: h + (captionH - well) / 2, width: well, height: well)
++            let g: CGFloat = dp(16)
++            glyph.frame = CGRect(x: glyphWell.frame.midX - g / 2, y: glyphWell.frame.midY - g / 2, width: g, height: g)
++            textX = glyphWell.frame.maxX + dp(10)
++        } else {
++            glyphWell.isHidden = true
++            let g: CGFloat = dp(18)
++            glyph.frame = CGRect(x: Self.padH, y: h + Self.padV + (lineH - g) / 2, width: g, height: g)
++            textX = glyph.frame.maxX + 8
++        }
+         let open: CGFloat = dp(22)
+-        let textW = w - textX - Self.padH - open - 6
++        let textW = max(0, w - textX - Self.padH - open - 6)
+         nameLabel.frame = CGRect(x: textX, y: h + Self.padV, width: textW, height: ceil(lineH))
+         hintLabel.frame = CGRect(x: textX, y: nameLabel.frame.maxY + dp(2), width: textW, height: hintH)
+         openGlyph.frame = CGRect(x: w - Self.padH - open, y: h + (bounds.height - h - open) / 2, width: open, height: open)

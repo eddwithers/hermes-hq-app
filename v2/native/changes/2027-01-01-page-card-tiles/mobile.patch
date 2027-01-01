@@ -1,0 +1,110 @@
+diff --git a/App/Chat/Cells/InlinePagePlayer.swift b/App/Chat/Cells/InlinePagePlayer.swift
+index 34bb72d..9aec93d 100644
+--- a/App/Chat/Cells/InlinePagePlayer.swift
++++ b/App/Chat/Cells/InlinePagePlayer.swift
+@@ -61,6 +61,7 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+ @MainActor final class InlinePagePlayer: UIView {
+     private let action = UIButton(type: .system)
+     private let expand = UIButton(type: .system)
++    private let pinButton = UIButton(type: .system)
+     private let topRule = UIView()
+     private let status = UILabel()
+     private var source: InlinePageSource?
+@@ -85,6 +86,9 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         expand.accessibilityIdentifier = "chat.page-expand"
+         expand.isAccessibilityElement = true
+         expand.addTarget(self, action: #selector(expandPage), for: .touchUpInside)
++        pinButton.accessibilityIdentifier = "chat.page-pin"
++        pinButton.isAccessibilityElement = true
++        pinButton.addTarget(self, action: #selector(toggleTilePin), for: .touchUpInside)
+         topRule.backgroundColor = ChatPalette.separator.withAlphaComponent(0.35)
+         topRule.isUserInteractionEnabled = false
+         status.textColor = ChatPalette.label2
+@@ -92,8 +96,10 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         status.adjustsFontForContentSizeCategory = true
+         status.numberOfLines = 0
+         status.textAlignment = .center
+-        for child in [topRule, status, action, expand] { addSubview(child) }
++        for child in [topRule, status, action, expand, pinButton] { addSubview(child) }
+         clipsToBounds = true
++        NotificationCenter.default.addObserver(self, selector: #selector(pinsChanged(_:)),
++                                               name: ArtifactPins.didChange, object: nil)
+         update()
+     }
+ 
+@@ -195,12 +201,31 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         return (path, name, context)
+     }
+ 
++    private var isPinned: Bool {
++        guard let target = fileTarget else { return false }
++        return ArtifactPins.of(accountId: target.context.accountId)
++            .isPinned(profile: target.context.profile, value: target.path)
++    }
++
+     private var nearestViewController: UIViewController? {
+         var responder: UIResponder? = self
+         while let current = responder, !(current is UIViewController) { responder = current.next }
+         return responder as? UIViewController
+     }
+ 
++    @objc nonisolated private func pinsChanged(_ note: Notification) {
++        if Thread.isMainThread {
++            MainActor.assumeIsolated { handlePinsChanged() }
++        } else {
++            Task { @MainActor [weak self] in self?.handlePinsChanged() }
++        }
++    }
++
++    private func handlePinsChanged() {
++        guard fileTarget != nil else { return }
++        update()
++    }
++
+     private func update() {
+         lastHasSpace = hasSpace
+         let started = read != nil || web != nil
+@@ -209,6 +234,14 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         action.accessibilityHint = started ? "Closes the interactive page" : "Runs this page offline"
+         expand.isHidden = read != nil || (web == nil && !hasSpace)
+         label(expand, web != nil ? "Expand" : "Close", symbol: web != nil ? "arrow.up.left.and.arrow.down.right" : "xmark")
++        let showPin = idle && !hasSpace && fileTarget != nil
++        pinButton.isHidden = !showPin
++        if showPin {
++            let pinned = isPinned
++            label(pinButton, pinned ? "In Tiles" : "Add to Tiles", symbol: pinned ? "pin.fill" : "pin")
++            pinButton.accessibilityHint = hqText(pinned ? "Removes this page from Your Tiles" : "Pins this page to Your Tiles")
++            pinButton.accessibilityTraits = pinned ? [.button, .selected] : .button
++        }
+         topRule.isHidden = web != nil || fileTarget == nil
+         setNeedsLayout()
+     }
+@@ -218,7 +251,7 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         if hasSpace != lastHasSpace {
+             update()
+         }
+-        let second = expand.isHidden ? nil : expand
++        let second = [expand, pinButton].first { !$0.isHidden }
+         let share = second == nil ? bounds.width : bounds.width / 2
+         let crowded = [action, second].compactMap { $0 }.contains { room(for: $0, symbol: true) > share }
+         if crowded != tight {
+@@ -243,6 +276,19 @@ nonisolated enum InlinePageSource: Equatable, Sendable {
+         }
+         action.frame = CGRect(x: 0, y: barY, width: width, height: InlinePageSource.bar)
+         expand.frame = CGRect(x: width, y: barY, width: bounds.width - width, height: InlinePageSource.bar)
++        pinButton.frame = CGRect(x: width, y: barY, width: bounds.width - width, height: InlinePageSource.bar)
++    }
++
++    @objc private func toggleTilePin() {
++        guard let target = fileTarget else { return }
++        let pins = ArtifactPins.of(accountId: target.context.accountId)
++        let title = PageSnapshots.shared.head(path: target.path, context: target.context)?.title
++        let cleanName = PageCardTitle.displayName(file: target.name, title: title)
++        let record = PinActions.record(path: target.path, name: cleanName, kind: .file,
++                                       context: target.context, sessionId: target.context.storedSessionId,
++                                       sessionTitle: "")
++        PinActions.toggle(record, pins: pins, from: nearestViewController)
++        update()
+     }
+ 
+     @objc private func activate() {

@@ -23,6 +23,13 @@ nonisolated enum UsagePortal {
         return Destination(title: title, url: url)
     }
 
+    /// The page behind a provider's limits. A plan keeps its own page while its limits can't be read and it has no
+    /// gauges. Only OpenRouter's prepaid credits come as a block without one.
+    static func destination(for block: UsageBlock) -> Destination? {
+        let prepaid = block.gauges.isEmpty && normalized(block.provider) == "openrouter"
+        return destination(provider: block.provider, fallbackTitle: block.title, kind: prepaid ? .balance : .plan)
+    }
+
     static func url(provider: String, kind: Kind = .plan) -> URL? {
         let slug = normalized(provider)
         switch slug {
@@ -48,8 +55,10 @@ nonisolated enum UsagePortal {
             return URL(string: "https://console.cloud.google.com/vertex-ai")
         case "copilot", "github-copilot", "copilot-acp":
             return URL(string: "https://github.com/settings/copilot")
-        case "xai", "xai-oauth":
+        case "xai":
             return URL(string: "https://console.x.ai")
+        case "xai-oauth":
+            return URL(string: "https://grok.com/?_s=usage")
         case "deepseek":
             return URL(string: "https://platform.deepseek.com/usage")
         case "fireworks":
@@ -59,10 +68,12 @@ nonisolated enum UsagePortal {
         case "ollama-cloud":
             return URL(string: "https://ollama.com/settings")
         case "minimax", "minimax-oauth":
-            return URL(string: "https://platform.minimax.io/user-center/payment/balance")
+            return URL(string: kind == .balance
+                ? "https://platform.minimax.io/user-center/payment/balance"
+                : "https://platform.minimax.io/console/plan")
         case "kimi-coding":
             return URL(string: kind == .balance
-                ? "https://platform.moonshot.ai/console/info"
+                ? "https://platform.kimi.ai/console/fee-detail"
                 : "https://www.kimi.com/code/console")
         case "alibaba":
             return URL(string: "https://modelstudio.console.alibabacloud.com")

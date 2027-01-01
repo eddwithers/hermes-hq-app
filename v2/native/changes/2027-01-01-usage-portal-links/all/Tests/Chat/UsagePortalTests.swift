@@ -47,10 +47,40 @@ struct UsagePortalTests {
         let kimiPlan = try #require(UsagePortal.destination(provider: "kimi-coding", kind: .plan))
         #expect(kimiPlan.url.absoluteString == "https://www.kimi.com/code/console")
         let kimiBalance = try #require(UsagePortal.destination(provider: "kimi-coding", kind: .balance))
-        #expect(kimiBalance.url.absoluteString == "https://platform.moonshot.ai/console/info")
+        #expect(kimiBalance.url.absoluteString == "https://platform.kimi.ai/console/fee-detail")
 
         let copilot = try #require(UsagePortal.destination(provider: "github-copilot"))
         #expect(copilot.url.absoluteString == "https://github.com/settings/copilot")
+    }
+
+    private func block(_ provider: String, gauges: [UsageGauge] = [], notes: [String] = []) -> UsageBlock {
+        UsageBlock(id: provider, provider: provider, title: provider, account: nil, current: false, gauges: gauges, notes: notes)
+    }
+
+    @Test func aPlanWithoutAReadingStillOpensItsPlanPage() {
+        for note in ["Limits unavailable", "Checking limits…", "Rate limited", "Signed out"] {
+            #expect(UsagePortal.destination(for: block("anthropic", notes: [note]))?.url.absoluteString
+                == "https://claude.ai/settings/usage")
+            #expect(UsagePortal.destination(for: block("kimi-coding", notes: [note]))?.url.absoluteString
+                == "https://www.kimi.com/code/console")
+        }
+    }
+
+    @Test func openRouterOpensCreditsUntilItsKeyHasALimit() {
+        let gauge = UsageGauge(id: "week", title: "Weekly", left: 0.5, reset: nil, resetsAt: nil)
+        #expect(UsagePortal.destination(for: block("openrouter", notes: ["$12.00 credits left"]))?.url.absoluteString
+            == "https://openrouter.ai/settings/credits")
+        #expect(UsagePortal.destination(for: block("openrouter", gauges: [gauge]))?.url.absoluteString
+            == "https://openrouter.ai/activity")
+    }
+
+    @Test func subscriptionsAndAPIKeysOpenTheirOwnPages() {
+        #expect(UsagePortal.url(provider: "xai-oauth")?.absoluteString == "https://grok.com/?_s=usage")
+        #expect(UsagePortal.url(provider: "xai")?.absoluteString == "https://console.x.ai")
+        #expect(UsagePortal.url(provider: "minimax-oauth", kind: .plan)?.absoluteString
+            == "https://platform.minimax.io/console/plan")
+        #expect(UsagePortal.url(provider: "minimax", kind: .balance)?.absoluteString
+            == "https://platform.minimax.io/user-center/payment/balance")
     }
 
     @Test func normalizesCaseWhitespaceAndAliases() {

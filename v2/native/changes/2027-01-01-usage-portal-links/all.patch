@@ -30,7 +30,7 @@ index 02ef6e46..1f521f34 100644
              } header: {
                  HQSectionLabel {
                      HStack(spacing: dp(8)) {
-@@ -640,6 +661,44 @@ struct UsageLimitsView: View {
+@@ -640,6 +661,43 @@ struct UsageLimitsView: View {
          return strained ? "Add Backup \(block.title) Account…" : nil
      }
  
@@ -38,8 +38,7 @@ index 02ef6e46..1f521f34 100644
 +    private func portalDestination(for block: UsageBlock) -> UsagePortal.Destination? {
 +        let sameProvider = model.blocks.filter { $0.provider == block.provider }
 +        guard sameProvider.last?.id == block.id else { return nil }
-+        return UsagePortal.destination(provider: block.provider, fallbackTitle: block.title,
-+                                       kind: block.gauges.isEmpty ? .balance : .plan)
++        return UsagePortal.destination(for: block)
 +    }
 +
 +    @ViewBuilder private func payAsYouGoRow(_ row: UsageBalanceRow, quiet: Bool = false) -> some View {
@@ -75,7 +74,7 @@ index 02ef6e46..1f521f34 100644
      /// The chat's own provider first: when it pays as it goes and has a balance to show, that leads the page.
      private var balancesFirst: Bool { shownBalances.first?.current == true }
  
-@@ -666,7 +725,7 @@ struct UsageLimitsView: View {
+@@ -666,7 +724,7 @@ struct UsageLimitsView: View {
      @ViewBuilder private var balanceSection: some View {
          if !model.balances.isEmpty {
              Section {
@@ -84,7 +83,7 @@ index 02ef6e46..1f521f34 100644
                  if !quietBalances.isEmpty {
                      if DeviceWord.isMac {
                          // [mac] Mac polish #126: the fold's › is the Mac's quiet chevron (`MacChevron`, as every other
-@@ -682,10 +741,10 @@ struct UsageLimitsView: View {
+@@ -682,10 +740,10 @@ struct UsageLimitsView: View {
                              .contentShape(Rectangle())
                          }
                          .accessibilityValue(quietOpen ? "Expanded" : "Collapsed")
@@ -97,7 +96,7 @@ index 02ef6e46..1f521f34 100644
                          } label: { quietLabel }
                          .tint(Color.hqLabel2)
                      }
-@@ -710,6 +769,7 @@ struct UsageLimitsView: View {
+@@ -710,6 +768,7 @@ struct UsageLimitsView: View {
  /// note under the name. At the largest text sizes the balance goes under the name.
  struct UsageBalanceRowView: View {
      var row: UsageBalanceRow
@@ -105,7 +104,7 @@ index 02ef6e46..1f521f34 100644
      @Environment(\.dynamicTypeSize) private var typeSize
  
      var body: some View {
-@@ -717,7 +777,7 @@ struct UsageBalanceRowView: View {
+@@ -717,7 +776,7 @@ struct UsageBalanceRowView: View {
          // the name), so that row is centred instead: it has no note, so its name is one line.
          let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: dp(4)))
              : AnyLayout(HStackLayout(alignment: row.balance == .checking ? .center : .firstTextBaseline, spacing: dp(8)))
@@ -114,7 +113,7 @@ index 02ef6e46..1f521f34 100644
              VStack(alignment: .leading, spacing: dp(2)) {
                  Text(row.label).foregroundStyle(Color.hqLabel)
                  if let note = row.note {
-@@ -736,9 +796,15 @@ struct UsageBalanceRowView: View {
+@@ -736,9 +795,15 @@ struct UsageBalanceRowView: View {
              }
              .layoutPriority(1)
          }
@@ -132,7 +131,7 @@ index 02ef6e46..1f521f34 100644
      }
  
      private var amount: Bool {
-@@ -752,17 +818,24 @@ struct UsageBalanceRowView: View {
+@@ -752,17 +817,24 @@ struct UsageBalanceRowView: View {
  /// A login under Balance not reported: its name, and where its balance shows instead when Hermes can give one.
  struct UsageQuietBalanceRow: View {
      var row: UsageBalanceRow
@@ -164,7 +163,7 @@ diff --git a/App/Mac/MacSidebarUsage.swift b/App/Mac/MacSidebarUsage.swift
 index 77f00687..7921f67d 100644
 --- a/App/Mac/MacSidebarUsage.swift
 +++ b/App/Mac/MacSidebarUsage.swift
-@@ -672,8 +672,29 @@ private struct SidebarUsagePanelView: View {
+@@ -672,8 +672,28 @@ private struct SidebarUsagePanelView: View {
                          .filter { !$0.isEmpty }
                          .joined(separator: " · ")
                      VStack(alignment: .leading, spacing: dp(10)) {
@@ -174,8 +173,7 @@ index 77f00687..7921f67d 100644
 +                            Text(heading)
 +                                .font(Font.hq(.subheadline, weight: .semibold)).foregroundStyle(Color.hqLabel)
 +                            Spacer(minLength: dp(8))
-+                            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: providerName,
-+                                                                    kind: block.gauges.isEmpty ? .balance : .plan) {
++                            if let portal = UsagePortal.destination(for: block) {
 +                                let label = heading == providerName ? portal.actionTitle : "\(portal.actionTitle) (\(heading))"
 +                                Button {
 +                                    LinkOpener.openOutside(portal.url)

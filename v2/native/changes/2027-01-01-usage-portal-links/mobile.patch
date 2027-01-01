@@ -9,7 +9,7 @@ index df940305..65068182 100644
 -            UsageSummary(block: block, direction: direction)
 -                .padding(dp(6))
 -                .accessibilityElement(children: .combine)
-+            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: block.title, kind: .balance) {
++            if let portal = UsagePortal.destination(for: block) {
 +                Button {
 +                    Haptics.play(.selection)
 +                    LinkOpener.openOutside(portal.url)
@@ -42,12 +42,11 @@ index df940305..65068182 100644
          } else {
              let active = choice == block.id
              Button {
-@@ -1178,6 +1205,33 @@ private struct UsageAccountCard: View {
+@@ -1178,6 +1205,32 @@ private struct UsageAccountCard: View {
                  Text("Share of usage by model").font(Font.hq(.subheadline, weight: .semibold))
                  UsageShares(shares: block.shares)
              }
-+            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: block.title,
-+                                                    kind: block.gauges.isEmpty ? .balance : .plan) {
++            if let portal = UsagePortal.destination(for: block) {
 +                Divider()
 +                Button {
 +                    Haptics.play(.selection)

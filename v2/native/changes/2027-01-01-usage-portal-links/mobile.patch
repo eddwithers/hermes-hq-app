@@ -1,0 +1,78 @@
+diff --git a/App/Pages/MoreUsage.swift b/App/Pages/MoreUsage.swift
+index df940305..65068182 100644
+--- a/App/Pages/MoreUsage.swift
++++ b/App/Pages/MoreUsage.swift
+@@ -973,9 +973,36 @@ private struct UsageAccountsList: View {
+ 
+     @ViewBuilder private func providerRow(_ block: UsageBlock) -> some View {
+         if block.gauges.isEmpty {
+-            UsageSummary(block: block, direction: direction)
+-                .padding(dp(6))
+-                .accessibilityElement(children: .combine)
++            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: block.title, kind: .balance) {
++                Button {
++                    Haptics.play(.selection)
++                    LinkOpener.openOutside(portal.url)
++                } label: {
++                    HStack(alignment: .center, spacing: dp(8)) {
++                        UsageSummary(block: block, direction: direction)
++                        Image(systemName: "arrow.up.right")
++                            .font(Font.hq(.footnote, weight: .semibold))
++                            .foregroundStyle(Color.hqLabel2)
++                            .accessibilityHidden(true)
++                    }
++                    .padding(.horizontal, dp(6))
++                    .padding(.vertical, dp(10))
++                    .frame(minHeight: 48)
++                    .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel(
++                    [block.meterSummary(direction), portal.actionTitle]
++                        .filter { !$0.isEmpty }
++                        .joined(separator: ", ")
++                )
++                .accessibilityHint("Opens in your browser")
++                .accessibilityIdentifier("more.usage.portal." + block.id)
++            } else {
++                UsageSummary(block: block, direction: direction)
++                    .padding(dp(6))
++                    .accessibilityElement(children: .combine)
++            }
+         } else {
+             let active = choice == block.id
+             Button {
+@@ -1178,6 +1205,33 @@ private struct UsageAccountCard: View {
+                 Text("Share of usage by model").font(Font.hq(.subheadline, weight: .semibold))
+                 UsageShares(shares: block.shares)
+             }
++            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: block.title,
++                                                    kind: block.gauges.isEmpty ? .balance : .plan) {
++                Divider()
++                Button {
++                    Haptics.play(.selection)
++                    LinkOpener.openOutside(portal.url)
++                } label: {
++                    HStack(spacing: dp(8)) {
++                        Text(portal.actionTitle)
++                            .font(Font.hq(.subheadline, weight: .medium))
++                            .foregroundStyle(Color.hqTint)
++                            .multilineTextAlignment(.leading)
++                            .fixedSize(horizontal: false, vertical: true)
++                        Spacer(minLength: dp(8))
++                        Image(systemName: "arrow.up.right")
++                            .font(Font.hq(.footnote, weight: .semibold))
++                            .foregroundStyle(Color.hqLabel2)
++                            .accessibilityHidden(true)
++                    }
++                    .frame(minHeight: 44)
++                    .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel(portal.actionTitle)
++                .accessibilityHint("Opens in your browser")
++                .accessibilityIdentifier("more.usage.portal." + block.provider)
++            }
+         }
+         .padding(.horizontal, dp(5))
+         .accessibilityElement(children: .contain)

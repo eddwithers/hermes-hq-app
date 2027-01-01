@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac"],
+  "kind": "improved",
+  "title": "Provider links on usage meters",
+  "detail": "Tap a provider's usage link in the rings popover, Usage & Limits sheet, or Mac sidebar to open its live billing and allowance page in your browser.",
+  "test": "Open usage meters for Nous or OpenRouter and tap the usage portal link. Check that it opens the provider's billing or credits page."
+}

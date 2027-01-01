@@ -1,0 +1,198 @@
+diff --git a/App/Chat/Menus/UsageLimitsSheet.swift b/App/Chat/Menus/UsageLimitsSheet.swift
+index 02ef6e46..1f521f34 100644
+--- a/App/Chat/Menus/UsageLimitsSheet.swift
++++ b/App/Chat/Menus/UsageLimitsSheet.swift
+@@ -608,6 +608,27 @@ struct UsageLimitsView: View {
+                     }
+                     .accessibilityIdentifier("usage.manage-accounts.\(block.provider)")
+                 }
++                if let portal = portalDestination(for: block) {
++                    Button {
++                        Haptics.play(.selection)
++                        LinkOpener.openOutside(portal.url)
++                    } label: {
++                        HStack(spacing: dp(8)) {
++                            if DeviceWord.isMac {
++                                Text(portal.actionTitle).foregroundStyle(Color.hqTint)
++                            } else {
++                                Label(portal.actionTitle, systemImage: "safari").foregroundStyle(Color.hqTint)
++                            }
++                            Spacer()
++                            Image(systemName: "arrow.up.right")
++                                .font(Font.hq(.footnote, weight: .semibold))
++                                .foregroundStyle(Color.hqLabel2)
++                                .accessibilityHidden(true)
++                        }
++                    }
++                    .accessibilityHint("Opens in your browser")
++                    .accessibilityIdentifier("usage.portal.\(block.provider)")
++                }
+             } header: {
+                 HQSectionLabel {
+                     HStack(spacing: dp(8)) {
+@@ -640,6 +661,44 @@ struct UsageLimitsView: View {
+         return strained ? "Add Backup \(block.title) Account…" : nil
+     }
+ 
++    /// Shows one external portal link at the end of a provider's section so multi-account pools don't repeat it.
++    private func portalDestination(for block: UsageBlock) -> UsagePortal.Destination? {
++        let sameProvider = model.blocks.filter { $0.provider == block.provider }
++        guard sameProvider.last?.id == block.id else { return nil }
++        return UsagePortal.destination(provider: block.provider, fallbackTitle: block.title,
++                                       kind: block.gauges.isEmpty ? .balance : .plan)
++    }
++
++    @ViewBuilder private func payAsYouGoRow(_ row: UsageBalanceRow, quiet: Bool = false) -> some View {
++        let portal = UsagePortal.destination(provider: row.provider, fallbackTitle: row.title, kind: .balance)
++        if let portal {
++            Button {
++                Haptics.play(.selection)
++                LinkOpener.openOutside(portal.url)
++            } label: {
++                HStack(alignment: .center, spacing: dp(8)) {
++                    if quiet {
++                        UsageQuietBalanceRow(row: row, ownAccessibility: false)
++                    } else {
++                        UsageBalanceRowView(row: row, ownAccessibility: false)
++                    }
++                    Image(systemName: "arrow.up.right")
++                        .font(Font.hq(.footnote, weight: .semibold))
++                        .foregroundStyle(Color.hqLabel2)
++                        .accessibilityHidden(true)
++                }
++                .contentShape(Rectangle())
++                .accessibilityElement(children: .combine)
++            }
++            .accessibilityHint("Opens \(portal.title) usage in your browser")
++            .accessibilityIdentifier("usage.balance.\(row.provider)")
++        } else if quiet {
++            UsageQuietBalanceRow(row: row)
++        } else {
++            UsageBalanceRowView(row: row)
++        }
++    }
++
+     /// The chat's own provider first: when it pays as it goes and has a balance to show, that leads the page.
+     private var balancesFirst: Bool { shownBalances.first?.current == true }
+ 
+@@ -666,7 +725,7 @@ struct UsageLimitsView: View {
+     @ViewBuilder private var balanceSection: some View {
+         if !model.balances.isEmpty {
+             Section {
+-                ForEach(shownBalances) { row in UsageBalanceRowView(row: row) }
++                ForEach(shownBalances) { row in payAsYouGoRow(row) }
+                 if !quietBalances.isEmpty {
+                     if DeviceWord.isMac {
+                         // [mac] Mac polish #126: the fold's › is the Mac's quiet chevron (`MacChevron`, as every other
+@@ -682,10 +741,10 @@ struct UsageLimitsView: View {
+                             .contentShape(Rectangle())
+                         }
+                         .accessibilityValue(quietOpen ? "Expanded" : "Collapsed")
+-                        if quietOpen { ForEach(quietBalances) { row in UsageQuietBalanceRow(row: row) } }
++                        if quietOpen { ForEach(quietBalances) { row in payAsYouGoRow(row, quiet: true) } }
+                     } else {
+                         DisclosureGroup(isExpanded: $quietOpen) {
+-                            ForEach(quietBalances) { row in UsageQuietBalanceRow(row: row) }
++                            ForEach(quietBalances) { row in payAsYouGoRow(row, quiet: true) }
+                         } label: { quietLabel }
+                         .tint(Color.hqLabel2)
+                     }
+@@ -710,6 +769,7 @@ struct UsageLimitsView: View {
+ /// note under the name. At the largest text sizes the balance goes under the name.
+ struct UsageBalanceRowView: View {
+     var row: UsageBalanceRow
++    var ownAccessibility = true
+     @Environment(\.dynamicTypeSize) private var typeSize
+ 
+     var body: some View {
+@@ -717,7 +777,7 @@ struct UsageBalanceRowView: View {
+         // the name), so that row is centred instead: it has no note, so its name is one line.
+         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: dp(4)))
+             : AnyLayout(HStackLayout(alignment: row.balance == .checking ? .center : .firstTextBaseline, spacing: dp(8)))
+-        layout {
++        let content = layout {
+             VStack(alignment: .leading, spacing: dp(2)) {
+                 Text(row.label).foregroundStyle(Color.hqLabel)
+                 if let note = row.note {
+@@ -736,9 +796,15 @@ struct UsageBalanceRowView: View {
+             }
+             .layoutPriority(1)
+         }
++        .frame(maxWidth: .infinity, alignment: .leading)
+         .padding(.vertical, dp(2))
+-        .accessibilityElement(children: .combine)
+-        .accessibilityIdentifier("usage.balance.\(row.provider)")
++        if ownAccessibility {
++            content
++                .accessibilityElement(children: .combine)
++                .accessibilityIdentifier("usage.balance.\(row.provider)")
++        } else {
++            content
++        }
+     }
+ 
+     private var amount: Bool {
+@@ -752,17 +818,24 @@ struct UsageBalanceRowView: View {
+ /// A login under Balance not reported: its name, and where its balance shows instead when Hermes can give one.
+ struct UsageQuietBalanceRow: View {
+     var row: UsageBalanceRow
++    var ownAccessibility = true
+ 
+     var body: some View {
+-        VStack(alignment: .leading, spacing: dp(2)) {
++        let content = VStack(alignment: .leading, spacing: dp(2)) {
+             Text(row.label).foregroundStyle(Color.hqLabel2)
+             if let note = row.note {
+                 Text(note).font(Font.hq(.footnote)).foregroundStyle(Color.hqLabel2)
+             }
+         }
++        .frame(maxWidth: .infinity, alignment: .leading)
+         .padding(.vertical, dp(2))
+-        .accessibilityElement(children: .combine)
+-        .accessibilityIdentifier("usage.balance.\(row.provider)")
++        if ownAccessibility {
++            content
++                .accessibilityElement(children: .combine)
++                .accessibilityIdentifier("usage.balance.\(row.provider)")
++        } else {
++            content
++        }
+     }
+ }
+ 
+diff --git a/App/Mac/MacSidebarUsage.swift b/App/Mac/MacSidebarUsage.swift
+index 77f00687..7921f67d 100644
+--- a/App/Mac/MacSidebarUsage.swift
++++ b/App/Mac/MacSidebarUsage.swift
+@@ -672,8 +672,29 @@ private struct SidebarUsagePanelView: View {
+                         .filter { !$0.isEmpty }
+                         .joined(separator: " · ")
+                     VStack(alignment: .leading, spacing: dp(10)) {
+-                        Text(heading)
+-                            .font(Font.hq(.subheadline, weight: .semibold)).foregroundStyle(Color.hqLabel)
++                        HStack(alignment: .center, spacing: dp(8)) {
++                            Text(heading)
++                                .font(Font.hq(.subheadline, weight: .semibold)).foregroundStyle(Color.hqLabel)
++                            Spacer(minLength: dp(8))
++                            if let portal = UsagePortal.destination(provider: block.provider, fallbackTitle: providerName,
++                                                                    kind: block.gauges.isEmpty ? .balance : .plan) {
++                                let label = heading == providerName ? portal.actionTitle : "\(portal.actionTitle) (\(heading))"
++                                Button {
++                                    LinkOpener.openOutside(portal.url)
++                                } label: {
++                                    Image(systemName: "arrow.up.right")
++                                        .font(Font.hq(.footnote, weight: .medium))
++                                        .foregroundStyle(Color.hqLabel2)
++                                        .frame(minWidth: dp(24), minHeight: dp(24))
++                                        .contentShape(Rectangle())
++                                }
++                                .buttonStyle(.plain)
++                                .help(portal.actionTitle)
++                                .accessibilityLabel(label)
++                                .accessibilityHint("Opens in your browser")
++                                .accessibilityIdentifier("mac-sidebar.usage.portal.\(block.id)")
++                            }
++                        }
+                         ForEach(block.gauges) { gauge in
+                             let label = SidebarUsage.shortTitle(gauge)
+                             VStack(alignment: .leading, spacing: dp(2)) {
